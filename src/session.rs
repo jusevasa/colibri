@@ -435,6 +435,18 @@ pub fn typed_prompt(
     (found.len >= 2 && found.len <= cols && typing).then_some(found)
 }
 
+/// Máquina y carpeta de un prompt remoto: del título que publica el servidor (`title_host`)
+/// y, si no lo dice, del propio prompt. Lo que ninguno nombra queda en `None`.
+pub fn remote_place(title: Option<&str>, found: RemotePrompt) -> (Option<String>, Option<String>) {
+    let titled = title.and_then(title_host);
+    let dir = titled
+        .as_ref()
+        .and_then(|(_, dir)| dir.clone())
+        .or(found.dir);
+    let host = titled.map(|(host, _)| host).or(found.host);
+    (host, dir)
+}
+
 /// Texto de la pestaña dentro de una sesión ssh: la máquina y, si se sabe, la carpeta.
 pub fn remote_label(host: &str, dir: Option<&str>) -> String {
     match dir {
@@ -949,6 +961,9 @@ pub struct Session {
     /// Máquina y carpeta remotas del último prompt visto (`remote_place`), para la pestaña.
     remote_host: Option<String>,
     remote_dir: Option<String>,
+    /// `title` llegó durante la conexión actual: uno que quedara de otra máquina (si esta
+    /// no publica el suyo) no sirve para saber dónde se está.
+    remote_titled: bool,
     pub agent: Option<Agent>,
     /// La sesión de Claude Code de la pestaña (`~/.claude/sessions/<pid>.json`), la última
     /// que se vio: al restaurar se retoma esa y no «la más reciente de la carpeta».
@@ -1142,6 +1157,7 @@ impl Session {
             remote_idle: false,
             remote_host: None,
             remote_dir: None,
+            remote_titled: false,
             agent: None,
             claude: None,
             busy: false,
@@ -1400,7 +1416,8 @@ impl Session {
                 return;
             };
             let len = found.len;
-            let (host, dir) = self.remote_place(found);
+            let (host, dir) = remote_place(self.remote_title(), found);
+            let host = host.or_else(|| self.remote_target.clone());
             if host.is_none() && dir.is_none() {
                 return;
             }
@@ -1501,19 +1518,9 @@ impl Session {
         self.remote
     }
 
-    /// Máquina y carpeta de un prompt remoto, por este orden: del título que publica el
-    /// servidor (`title_host`), del propio prompt y, la máquina, del comando `ssh`.
-    fn remote_place(&self, found: RemotePrompt) -> (Option<String>, Option<String>) {
-        let titled = title_host(self.clean_title());
-        let dir = titled
-            .as_ref()
-            .and_then(|(_, dir)| dir.clone())
-            .or(found.dir);
-        let host = titled
-            .map(|(host, _)| host)
-            .or(found.host)
-            .or_else(|| self.remote_target.clone());
-        (host, dir)
+    /// El título que publicó el servidor de esta conexión (no uno que quedara de otra).
+    fn remote_title(&self) -> Option<&str> {
+        self.remote_titled.then(|| self.clean_title())
     }
 
     /// El prompt de la máquina remota bajo el cursor, si está esperando una orden. Con un
@@ -2001,7 +2008,10 @@ impl Session {
                         self.last_active_output = now;
                     }
                 }
-                Event::Title(t) => self.title = t,
+                Event::Title(t) => {
+                    self.title = t;
+                    self.remote_titled = true;
+                }
                 Event::ResetTitle => self.title.clear(),
                 Event::PtyWrite(s) => self.send(s.into_bytes()),
                 Event::ClipboardStore(_, s) => ctx.copy_text(s),
@@ -2137,6 +2147,7 @@ impl Session {
                 if (self.remote, &self.remote_target) != (was.0, &was.1) {
                     self.remote_host = None;
                     self.remote_dir = None;
+                    self.remote_titled = false;
                 }
                 let agent = if fg == self.shell_pid {
                     None
@@ -2162,11 +2173,14 @@ impl Session {
                 .flatten();
             self.remote_idle = found.is_some();
             if let Some(found) = found {
-                let (host, dir) = self.remote_place(found);
-                if (host.as_ref(), dir.as_ref())
-                    != (self.remote_host.as_ref(), self.remote_dir.as_ref())
-                {
+                // Cada dato se cambia solo si este prompt lo nombra: un `$ ` a secas no
+                // borra la carpeta ni la máquina vistas en esta conexión.
+                let (host, dir) = remote_place(self.remote_title(), found);
+                if host.is_some() && host != self.remote_host {
                     self.remote_host = host;
+                    moved = true;
+                }
+                if dir.is_some() && dir != self.remote_dir {
                     self.remote_dir = dir;
                     moved = true;
                 }
@@ -2559,6 +2573,23 @@ mod tests {
         );
         // Más ancho que la ventana: no se puede sellar.
         assert_eq!(typed_prompt(&prompt, 23, false, 20), None);
+    }
+
+    #[test]
+    fn maquina_y_carpeta_del_prompt_remoto() {
+        let found = |s: &str| remote_prompt(&chars(s)).unwrap();
+        // El título de esta conexión manda sobre el prompt.
+        assert_eq!(
+            remote_place(Some("ana@web01: /srv"), found("ana@web01:~$ ")),
+            (Some("ana@web01".into()), Some("/srv".into()))
+        );
+        // Sin título de esta conexión (uno de otra no se pasa), lo que diga el prompt.
+        assert_eq!(
+            remote_place(None, found("ana@nueva:~$ ")),
+            (Some("ana@nueva".into()), Some("~".into()))
+        );
+        // Un prompt que no nombra la máquina no se la inventa: no cae al destino del ssh.
+        assert_eq!(remote_place(None, found("➜  app ")).0, None);
     }
 
     #[test]
