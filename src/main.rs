@@ -3194,7 +3194,11 @@ impl shell::App for App {
         if !self.show_agents {
             self.w.agents_search_focus = false;
         }
-        let typing = self.w.search_focus || self.w.agents_search_focus;
+        // Con un menú abierto (clic derecho en la terminal o en una pestaña) el teclado es del
+        // menú: Enter no acepta la sugerencia ni ejecuta el comando, y las flechas no recorren
+        // el historial. Se mira la memoria de egui, que sigue abierta entre cuadros.
+        let typing =
+            self.w.search_focus || self.w.agents_search_focus || egui::Popup::is_any_open(&ctx);
         if !typing && self.w.overlay == overlay::Overlay::None {
             self.suggest_key(&ctx);
             self.history_key(&ctx);
