@@ -118,10 +118,16 @@ fn show_grid(
 
     // El foco de teclado es de la terminal (Tab, flechas y Esc no navegan la interfaz),
     // salvo mientras escribes en un campo del panel; un clic en la terminal lo recupera.
+    // Con el menú del clic derecho abierto, el teclado es del menú: Enter elige, las flechas
+    // lo recorren y Esc lo cierra, y nada de eso llega al programa (un Enter ejecutaría el
+    // comando escrito). Al cerrarse, la terminal vuelve a pedir el foco.
     let id = resp.id;
-    let keyboard = keyboard || resp.clicked() || resp.drag_started();
+    let menu_open = resp.context_menu_opened();
+    let keyboard = !menu_open && (keyboard || resp.clicked() || resp.drag_started());
     ui.memory_mut(|mem| {
-        if keyboard {
+        if menu_open {
+            mem.surrender_focus(id);
+        } else if keyboard {
             mem.request_focus(id);
         }
         mem.set_focus_lock_filter(
