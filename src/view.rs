@@ -1324,15 +1324,17 @@ fn term_menu(
     if !clicked && !opened && !reopen {
         return None;
     }
-    if clicked && opened {
-        ctx.data_mut(|d| d.insert_temp(reopen_id, true));
-        ctx.request_repaint();
-    }
-    if clicked && !opened {
+    // Con informes de ratón, el clic derecho sin Shift es del programa: ni abre el menú ni lo
+    // reabre (si estaba abierto, ese clic lo cierra, porque aquí ya no se muestra).
+    if clicked {
         let shift = ctx.input(|i| i.modifiers.shift);
         if s.term.lock().mode().intersects(TermMode::MOUSE_MODE) && !shift {
             return None;
         }
+    }
+    if clicked && opened {
+        ctx.data_mut(|d| d.insert_temp(reopen_id, true));
+        ctx.request_repaint();
     }
     if clicked {
         // El enlace se busca al abrir (otro clic derecho lo reabre en su sitio, con el suyo):
