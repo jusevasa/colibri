@@ -12,6 +12,16 @@ pub struct T {
     pub failed: fn(i32, &str) -> String,
     /// Recuadro de un enlace web bajo el puntero: qué hace un clic.
     pub link_open: &'static str,
+    // Menú del clic derecho en la terminal.
+    /// Sobre un enlace web o de correo.
+    pub copy_link: &'static str,
+    pub open_link: &'static str,
+    /// Sobre la ruta de un archivo o carpeta.
+    pub copy_path: &'static str,
+    pub open_path: &'static str,
+    /// Lo seleccionado en la pantalla y el portapapeles.
+    pub copy: &'static str,
+    pub paste: &'static str,
 }
 
 fn duration_es(ms: u64) -> String {
@@ -42,6 +52,12 @@ pub const ES: T = T {
     duration: duration_es,
     failed: failed_es,
     link_open: "Clic para abrir",
+    copy_link: "Copiar enlace",
+    open_link: "Abrir enlace",
+    copy_path: "Copiar ruta",
+    open_path: "Abrir",
+    copy: "Copiar",
+    paste: "Pegar",
 };
 
 pub const EN: T = T {
@@ -49,6 +65,12 @@ pub const EN: T = T {
     duration: duration_en,
     failed: failed_en,
     link_open: "Click to open",
+    copy_link: "Copy Link",
+    open_link: "Open Link",
+    copy_path: "Copy Path",
+    open_path: "Open",
+    copy: "Copy",
+    paste: "Paste",
 };
 
 #[cfg(test)]

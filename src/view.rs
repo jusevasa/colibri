@@ -137,6 +137,8 @@ fn show_grid(
 
     let link = handle_input(ui, s, &resp, rect, origin, m, keyboard);
     link_card(ui, s, link.as_ref(), rect, origin, pal, m);
+    // Mientras el menú del clic derecho está abierto, su enlace se queda subrayado.
+    let link = term_menu(ui, s, &resp, origin, m).or(link);
 
     // Las líneas de cajas no se pintan como texto: en su sitio van las cajas, que dibuja
     // quien llama a partir de `s.chips_px`.
@@ -1288,6 +1290,119 @@ fn link_card(
         });
 }
 
+/// Menú del clic derecho en la terminal. Sobre un enlace web ofrece copiarlo o abrirlo; sobre
+/// la ruta de un archivo, copiar la ruta entera o abrirla (como ⌘-clic); y siempre, copiar lo
+/// seleccionado y pegar. Si el programa pidió informes de ratón, el clic derecho es suyo
+/// (con Shift sale el menú, igual que con Shift se selecciona). Devuelve el enlace del menú
+/// abierto, para subrayarlo.
+///
+/// Solo trabaja con un clic derecho o con el menú abierto: en el resto de cuadros no mira la
+/// rejilla.
+fn term_menu(
+    ui: &egui::Ui,
+    s: &mut Session,
+    resp: &egui::Response,
+    origin: Pos2,
+    m: &Metrics,
+) -> Option<Link> {
+    let ctx = ui.ctx().clone();
+    let id = resp.id.with("colibri-term-menu");
+    let reopen_id = id.with("reopen");
+    let opened = resp.context_menu_opened();
+    let clicked = resp.secondary_clicked();
+    // Un clic derecho con el menú abierto lo cierra (egui lo toma por un clic fuera); se
+    // vuelve a abrir en el cuadro siguiente, en el sitio nuevo y con su enlace.
+    let reopen = ctx
+        .data_mut(|d| d.remove_temp::<bool>(reopen_id))
+        .unwrap_or(false);
+    if !clicked && !opened && !reopen {
+        return None;
+    }
+    if clicked && opened {
+        ctx.data_mut(|d| d.insert_temp(reopen_id, true));
+        ctx.request_repaint();
+    }
+    if clicked && !opened {
+        let shift = ctx.input(|i| i.modifiers.shift);
+        if s.term.lock().mode().intersects(TermMode::MOUSE_MODE) && !shift {
+            return None;
+        }
+    }
+    if clicked {
+        // El enlace se busca al abrir (otro clic derecho lo reabre en su sitio, con el suyo):
+        // el menú se queda con él aunque la pantalla siga cambiando debajo. Las rutas son de
+        // esta máquina (en ssh, solo direcciones).
+        let found = ctx.pointer_latest_pos().and_then(|pos| {
+            let term = s.term.lock();
+            let offset = term.grid().display_offset();
+            let (point, _) = grid_point(pos, origin, m, s, offset);
+            let cwd = (!s.remote()).then_some(s.cwd.as_path());
+            link_at(&term, point, cwd)
+        });
+        ctx.data_mut(|d| d.insert_temp(id, found));
+    }
+    let link: Option<Link> = ctx.data(|d| d.get_temp(id)).flatten();
+    let mut menu = egui::Popup::context_menu(resp);
+    if reopen {
+        menu = menu.open_memory(egui::SetOpenCommand::Bool(true));
+    }
+    menu.show(|ui| {
+        let tx = &crate::i18n::t().term;
+        ui.set_min_width(180.0);
+        if let Some(link) = &link {
+            let (copy, open) = match link.target {
+                Target::Url(_) => (tx.copy_link, tx.open_link),
+                Target::File(..) => (tx.copy_path, tx.open_path),
+            };
+            if ui.button(copy).clicked() {
+                ctx.copy_text(copy_text(&link.target));
+                ui.close();
+            }
+            if ui.button(open).clicked() {
+                open_link(&link.target, &m.editor);
+                ui.close();
+            }
+            ui.separator();
+        }
+        let selection = s
+            .term
+            .lock()
+            .selection_to_string()
+            .filter(|t| !t.is_empty());
+        let copy = ui.add_enabled(selection.is_some(), egui::Button::new(tx.copy));
+        if copy.clicked() {
+            if let Some(text) = selection {
+                ctx.copy_text(text);
+            }
+            ui.close();
+        }
+        if ui.button(tx.paste).clicked() {
+            match crate::clip::paste_event() {
+                Some(egui::Event::Paste(text)) => s.paste(&text),
+                // Una imagen suelta: Ctrl+V, para que el programa la lea él (como ⌘V).
+                Some(egui::Event::PasteImage(_)) => s.input(vec![0x16]),
+                _ => {}
+            }
+            ui.close();
+        }
+    });
+    if resp.context_menu_opened() {
+        link
+    } else {
+        None
+    }
+}
+
+/// Lo que copia «Copiar enlace» o «Copiar ruta»: la dirección entera (la de un hiperenlace
+/// OSC 8, no el texto que se ve, que puede ir recortado), la de correo sin `mailto:` y la
+/// ruta absoluta del archivo, sin la línea ni la columna.
+fn copy_text(target: &Target) -> String {
+    match target {
+        Target::Url(url) => url.strip_prefix("mailto:").unwrap_or(url).to_string(),
+        Target::File(path, _, _) => path.display().to_string(),
+    }
+}
+
 /// `text` con como mucho `max` caracteres: si no cabe, se quita del medio (queda más del
 /// principio, que dice a dónde va el enlace) y en su lugar va «…».
 fn middle_truncate(text: &str, max: usize) -> String {
@@ -1913,7 +2028,9 @@ mod tests {
         assert_eq!(super::chip_lift(true, 4.0), 0.0);
     }
 
-    use super::{PointerEv, Target, Withheld, WithheldOut, opens_on_click, withheld_step};
+    use super::{
+        PointerEv, Target, Withheld, WithheldOut, copy_text, opens_on_click, withheld_step,
+    };
     use super::{file_command, mouse_seq, path_span, split_position, url_span};
 
     #[test]
@@ -1934,6 +2051,21 @@ mod tests {
         assert!(!opens_on_click(&url, true));
         // Las rutas siguen siendo de Quick Peek (clic) y de Colibrí con ⌘.
         assert!(!opens_on_click(&file, false));
+    }
+
+    #[test]
+    fn el_menu_copia_la_direccion_entera() {
+        let url = Target::Url("https://ddba3o9osmfy0.cloudfront.net/login?next=%2F".into());
+        assert_eq!(
+            copy_text(&url),
+            "https://ddba3o9osmfy0.cloudfront.net/login?next=%2F"
+        );
+        // De un correo se copia la dirección, sin el esquema.
+        let mail = Target::Url("mailto:dev@example.com".into());
+        assert_eq!(copy_text(&mail), "dev@example.com");
+        // De una ruta, la ruta absoluta sin la línea ni la columna.
+        let file = Target::File(PathBuf::from("/tmp/src/view.rs"), Some(120), Some(8));
+        assert_eq!(copy_text(&file), "/tmp/src/view.rs");
     }
 
     #[test]
