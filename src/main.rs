@@ -3106,6 +3106,9 @@ impl shell::App for App {
             s.frame_painted();
         }
         let ctx = ui.ctx().clone();
+        // Se mira antes de dibujar nada: el menú de una pestaña se cierra con Esc dentro de
+        // `tab_bar`, y esa tecla no debe llegar después a la terminal (ver `typing`).
+        let menu_was_open = egui::Popup::is_any_open(&ctx);
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
         if self.w.sessions.is_empty() {
@@ -3194,7 +3197,12 @@ impl shell::App for App {
         if !self.show_agents {
             self.w.agents_search_focus = false;
         }
-        let typing = self.w.search_focus || self.w.agents_search_focus;
+        // Con un menú abierto (clic derecho en la terminal o en una pestaña) el teclado es del
+        // menú: Enter no acepta la sugerencia ni ejecuta el comando, y las flechas no recorren
+        // el historial. Se mira la memoria de egui, que sigue abierta entre cuadros, y también
+        // si lo estaba al empezar este (la tecla que lo cerró tampoco es para la terminal).
+        let menu_open = menu_was_open || egui::Popup::is_any_open(&ctx);
+        let typing = self.w.search_focus || self.w.agents_search_focus || menu_open;
         if !typing && self.w.overlay == overlay::Overlay::None {
             self.suggest_key(&ctx);
             self.history_key(&ctx);

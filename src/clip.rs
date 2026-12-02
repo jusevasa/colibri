@@ -108,6 +108,12 @@ pub fn escape(path: &str) -> String {
     out
 }
 
+/// Lo que pegaría ⌘V ahora mismo, para «Pegar» del menú del clic derecho: archivos, texto o
+/// el aviso de una imagen, en el mismo orden. Sin la espera de lo que llega por Continuity.
+pub fn paste_event() -> Option<egui::Event> {
+    read().event()
+}
+
 /// Cambia las pulsaciones de ⌘C, ⌘X y ⌘V por los eventos de portapapeles de egui (eframe
 /// arranca con `clipboard_shortcuts: false`, así que llegan como teclas normales). Con una
 /// imagen y sin texto sale `PasteImage` con una imagen vacía: solo importa el aviso.
