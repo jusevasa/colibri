@@ -487,6 +487,20 @@ pub struct ChipRow {
     pub rule_above: bool,
 }
 
+/// Una línea de cajas en pantalla: su hueco, los datos de cada caja y, si es de un prompt
+/// ya usado, cómo acabó el comando que se lanzó desde él.
+#[derive(Clone, Debug)]
+pub struct ChipArea {
+    pub area: egui::Rect,
+    pub parts: Vec<(char, String)>,
+    /// Prompt ya usado (no es el último, o corre algo encima): se pinta como una línea gris
+    /// en vez de cajas, como en Warp.
+    pub past: bool,
+    /// Código de salida y milisegundos de su comando, si se saben (van en la marca del
+    /// prompt siguiente).
+    pub result: Option<(i32, u64)>,
+}
+
 /// Esquema del hiperenlace con el que la integración de zsh (`assets/shell/zshenv.zsh`)
 /// envuelve el prompt: sus celdas quedan marcadas en la rejilla con la carpeta en la que
 /// se pintó, codificada byte a byte como `%XX`.
@@ -998,8 +1012,8 @@ pub struct Session {
     pub scroll_acc: f32,
     /// Celda del cursor en pantalla en el último cuadro (para anclar el historial).
     pub cursor_px: Option<egui::Rect>,
-    /// Líneas de cajas en pantalla: su hueco y los datos de cada caja (se fija al pintar).
-    pub chips_px: Vec<(egui::Rect, Vec<(char, String)>)>,
+    /// Líneas de cajas en pantalla (se fija al pintar).
+    pub chips_px: Vec<ChipArea>,
     /// Filas en pantalla que se pintan corridas a la izquierda (sin el símbolo del prompt)
     /// y cuántas celdas; el ratón tiene que deshacer ese corrimiento.
     pub row_shifts: Vec<(i32, i32)>,

@@ -292,9 +292,13 @@ fn show_grid(
             .sum();
         (px / m.cell_w).ceil() as usize + 1
     };
+    // El último prompt es el que se usa, salvo que ya corra algo encima: entonces también es
+    // historia. Los remotos llevan el comando en la misma fila y siguen con cajas.
+    let at_prompt = s.at_prompt();
     s.chips_px = chip_rows
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
             // Con la fila de encima vacía, las cajas suben hacia ella y dejan aire sobre
             // el comando (12 px entre el borde de la caja y su fila, como en Warp).
             let lift = chip_lift(c.room_above, m.cell_h);
@@ -309,7 +313,13 @@ fn show_grid(
                 Pos2::new(origin.x, top),
                 Pos2::new(origin.x + right as f32 * m.cell_w, top + m.cell_h),
             );
-            (area, c.parts.clone())
+            let next = chip_rows.get(i + 1);
+            crate::session::ChipArea {
+                area,
+                parts: c.parts.clone(),
+                past: !c.inline && (next.is_some() || !at_prompt),
+                result: next.and_then(|n| n.result),
+            }
         })
         .collect();
     // Bajo una línea de cajas no se pinta el símbolo del prompt («❯ »): la fila se corre a
@@ -335,45 +345,31 @@ fn show_grid(
         let y = origin.y + (c.row - 1) as f32 * m.cell_h + 0.5;
         painter.hline(rect.x_range(), y, Stroke::new(1.0, rule));
     }
-    // Cada prompt marcado sabe cómo acabó el comando anterior: si falló, una barra roja
-    // en el margen recorre ese comando y su salida, y junto a sus cajas van el código de
-    // salida y lo que tardó (la duración sola, si acabó bien pero tardó).
+    // Cada prompt marcado sabe cómo acabó el comando anterior. Si falló, su bloque (desde
+    // la línea del prompt anterior hasta la raya de este) lleva el fondo rojo al 10 % y una
+    // barra de 5 px en el margen, como en Warp; código y duración van en la línea gris
+    // (`past_line`, que pinta quien llama).
+    let y = |row: i32| origin.y + row as f32 * m.cell_h;
     for (i, c) in chip_rows.iter().enumerate() {
-        let Some((status, ms)) = c.result else {
+        if !c.result.is_some_and(|(status, _)| status != 0) {
             continue;
-        };
-        let prev = i.checked_sub(1).map(|j| chip_rows[j].row);
-        // La etiqueta va junto a las cajas del prompt anterior: sube con ellas.
-        let prev_lift = i
-            .checked_sub(1)
-            .map_or(0.0, |j| chip_lift(chip_rows[j].room_above, m.cell_h));
-        let failed = status != 0;
-        let y = |row: i32| origin.y + row as f32 * m.cell_h;
-        if failed {
-            let bar = Rect::from_min_max(
-                Pos2::new(rect.left(), y(prev.unwrap_or(0)) - 3.0 - prev_lift),
-                Pos2::new(rect.left() + 3.0, y(c.row) - m.cell_h * 0.6),
-            );
-            painter.rect_filled(bar, 1.0, pal.ansi[1]);
         }
-        let tx = &crate::i18n::t().term;
-        let time = (tx.duration)(ms);
-        let label = match (failed, ms >= 1000) {
-            (true, _) => (tx.failed)(status, &time),
-            (false, true) => time,
-            (false, false) => continue,
+        let top = match i.checked_sub(1).map(|j| &chip_rows[j]) {
+            // Justo bajo la raya del bloque anterior (o, sin ella, desde su línea).
+            Some(p) if p.rule_above => y(p.row - 1) + 1.0,
+            Some(p) => y(p.row) - chip_lift(p.room_above, m.cell_h),
+            None => rect.top(),
         };
-        if let Some(prev) = prev {
-            painter.text(
-                Pos2::new(
-                    rect.right() - m.pad - 4.0,
-                    y(prev) + m.cell_h / 2.0 - 4.0 - prev_lift,
-                ),
-                Align2::RIGHT_CENTER,
-                label,
-                egui::FontId::proportional(m.font.size * 0.85),
-                if failed { pal.ansi[1] } else { pal.muted },
-            );
+        let bottom = if c.rule_above {
+            y(c.row - 1)
+        } else {
+            y(c.row) - chip_lift(c.room_above, m.cell_h)
+        };
+        let block = Rect::from_x_y_ranges(rect.x_range(), top.max(rect.top())..=bottom);
+        if block.height() > 0.0 {
+            painter.rect_filled(block, 0.0, pal.ansi[1].gamma_multiply(0.10));
+            let bar = Rect::from_min_size(block.min, Vec2::new(5.0, block.height()));
+            painter.rect_filled(bar, 0.0, pal.ansi[1]);
         }
     }
     // Fondos, letras, subrayados y viñetas, fila a fila (`walk_row`). Con instancias, solo
@@ -633,6 +629,39 @@ fn chip_lift(room_above: bool, cell_h: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Lo que dice la línea gris de un prompt ya usado (como en Warp): «carpeta git:(rama)» y,
+/// si se sabe cómo acabó su comando, la duración entre paréntesis o, si falló, el código y
+/// la duración (`true`: va en rojo). Los cambios sin guardar no salen: eran de entonces.
+pub fn past_line(
+    parts: &[(char, String)],
+    result: Option<(i32, u64)>,
+    texts: &crate::i18n::Texts,
+) -> (String, Option<(String, bool)>) {
+    use crate::session::{CHIP_BRANCH, CHIP_CHANGES};
+    let mut head = String::new();
+    for (kind, text) in parts {
+        match *kind {
+            CHIP_CHANGES => {}
+            CHIP_BRANCH => head.push_str(&format!(" git:({text})")),
+            _ => {
+                if !head.is_empty() {
+                    head.push(' ');
+                }
+                head.push_str(text);
+            }
+        }
+    }
+    let tail = result.map(|(status, ms)| {
+        let time = (texts.term.duration)(ms);
+        if status != 0 {
+            ((texts.term.failed)(status, &time), true)
+        } else {
+            (format!("({time})"), false)
+        }
+    });
+    (head, tail)
 }
 
 /// `COLIBRI_NO_GRID_CACHE`: rehacer la rejilla entera en cada cuadro, para comparar.
@@ -2300,6 +2329,40 @@ fn key_bytes(key: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// Un prompt ya usado es una línea gris «carpeta git:(rama)» y, detrás, cómo acabó su
+    /// comando: la duración entre paréntesis o, si falló, el código (para pintar en rojo).
+    #[test]
+    fn linea_de_un_prompt_anterior() {
+        use super::past_line;
+        use crate::session::{CHIP_BRANCH, CHIP_CHANGES, CHIP_DIR};
+        let es = crate::i18n::texts(crate::i18n::Lang::Es);
+        let parts = [
+            (CHIP_DIR, "colibri".to_string()),
+            (CHIP_BRANCH, "main".to_string()),
+            (CHIP_CHANGES, "3".to_string()),
+        ];
+        assert_eq!(
+            past_line(&parts, Some((0, 1200)), es),
+            (
+                "colibri git:(main)".to_string(),
+                Some(("(1.2 s)".to_string(), false))
+            )
+        );
+        assert_eq!(
+            past_line(&parts, Some((0, 12)), es).1,
+            Some(("(12 ms)".to_string(), false))
+        );
+        assert_eq!(
+            past_line(&parts[..1], Some((127, 40)), es),
+            (
+                "colibri".to_string(),
+                Some(("falló (127)  ·  40 ms".to_string(), true))
+            )
+        );
+        // Sin integración (o el comando no llegó a ejecutarse) no hay nada que añadir.
+        assert_eq!(past_line(&parts, None, es).1, None);
+    }
+
     /// Mover el ratón por la rejilla solo pide pasada si algo puede cambiar: si sale o entra
     /// de la zona (o de una caja del prompt) o si pasa de una celda a otra con un enlace en
     /// alguna de las dos. Si la pidiera siempre, eran ~300 pasadas/s sin nada que presentar.
