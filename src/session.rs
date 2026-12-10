@@ -38,6 +38,9 @@ pub enum Tok {
     Str,
     /// Una ruta que existe, en el comando de un prompt local (`Session::path_tokens`).
     Path,
+    /// Una orden que el shell no conoce, en el prompt que se escribe: conserva su color y
+    /// lleva un subrayado rojo discontinuo, como en Warp.
+    Unknown,
 }
 
 /// Colorea un comando por encima: la orden (y la que siga a `|`, `&&`, `;`), las opciones
@@ -117,6 +120,48 @@ fn split_rows(at: &[(i32, usize)], from: usize, to: usize) -> Vec<(i32, usize, u
 /// se escribe) no se mira lo que hay detrás: puede ser la sugerencia en gris de
 /// zsh-autosuggestions, que está en las celdas como si se hubiera tecleado.
 pub fn path_words(text: &[char], upto: Option<usize>) -> Vec<(usize, usize, String, bool)> {
+    prompt_words(text, upto)
+        .into_iter()
+        .filter(|w| !w.4 || looks_like_path(&w.2))
+        .map(|(from, to, word, typing, _)| (from, to, word, typing))
+        .collect()
+}
+
+/// Las órdenes de un comando (la primera palabra de cada una: al principio y tras `|`, `&&`,
+/// `;`, `&`), con su tramo, ya sin escapes ni comillas, y si es la palabra a medias en la
+/// que está el cursor. Las que parecen rutas (`./x`, `~/x`) no se juzgan como órdenes.
+pub fn command_words(text: &[char], upto: Option<usize>) -> Vec<(usize, usize, String, bool)> {
+    prompt_words(text, upto)
+        .into_iter()
+        .filter(|w| w.4 && !looks_like_path(&w.2))
+        .map(|(from, to, word, typing, _)| (from, to, word, typing))
+        .collect()
+}
+
+/// ¿Una orden que el shell no conoce (`known`: comandos, alias, funciones, órdenes internas
+/// y palabras reservadas)? La palabra a medias (`typing`) no cuenta mientras sea el principio
+/// de alguna conocida: si no, se pintaría de error a cada letra.
+pub fn unknown_command(
+    word: &str,
+    typing: bool,
+    known: &[&std::collections::HashSet<String>],
+) -> bool {
+    !known.iter().any(|set| set.contains(word))
+        && !(typing
+            && known
+                .iter()
+                .flat_map(|set| set.iter())
+                .any(|k| k.starts_with(word)))
+}
+
+fn looks_like_path(word: &str) -> bool {
+    word.contains('/') || word.starts_with(['.', '~'])
+}
+
+/// Las palabras de un comando que no son opciones, asignaciones, redirectores ni separadores,
+/// ni llevan lo que el shell expandiría: (inicio, fin, palabra, a medias, es la orden).
+/// Con `upto`, nada de lo que hay tras el cursor (ver `path_words`).
+fn prompt_words(text: &[char], upto: Option<usize>) -> Vec<(usize, usize, String, bool, bool)> {
     let limit = upto.unwrap_or(text.len()).min(text.len());
     let mut out = Vec::new();
     let mut first = true;
@@ -127,20 +172,33 @@ pub fn path_words(text: &[char], upto: Option<usize>) -> Vec<(usize, usize, Stri
             continue;
         }
         let start = i;
-        // Hasta el siguiente espacio fuera de comillas y sin escapar.
-        let mut quote = None;
-        while i < text.len() {
-            let c = text[i];
-            match quote {
-                Some(q) if c == q => quote = None,
-                Some('"') if c == '\\' => i += 1,
-                Some(_) => {}
-                None if c == '\\' => i += 1,
-                None if c == '\'' || c == '"' => quote = Some(c),
-                None if c.is_whitespace() => break,
-                None => {}
+        // `;`, `|` y `&&` separan aunque vayan pegados («ls; pwd», «a|b»): se toman como
+        // una palabra aparte (`2>&1` no, su `&` no va doble).
+        let separator = |i: usize| {
+            matches!(text[i], ';' | '|')
+                || (text[i] == '&' && text.get(i + 1) == Some(&'&'))
+                || (text[i] == '&' && i > 0 && text[i - 1] == '&')
+        };
+        if separator(i) {
+            while i < text.len() && separator(i) {
+                i += 1;
             }
-            i += 1;
+        } else {
+            // Hasta el siguiente espacio o separador fuera de comillas y sin escapar.
+            let mut quote = None;
+            while i < text.len() {
+                let c = text[i];
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    Some('"') if c == '\\' => i += 1,
+                    Some(_) => {}
+                    None if c == '\\' => i += 1,
+                    None if c == '\'' || c == '"' => quote = Some(c),
+                    None if c.is_whitespace() || separator(i) => break,
+                    None => {}
+                }
+                i += 1;
+            }
         }
         let end = i.min(text.len());
         if start >= limit {
@@ -163,10 +221,10 @@ pub fn path_words(text: &[char], upto: Option<usize>) -> Vec<(usize, usize, Stri
             continue;
         };
         let was_first = std::mem::replace(&mut first, false);
-        if word.is_empty() || (was_first && !(word.contains('/') || word.starts_with(['.', '~']))) {
+        if word.is_empty() {
             continue;
         }
-        out.push((start, cut, word, typing));
+        out.push((start, cut, word, typing, was_first));
         if typing {
             break;
         }
@@ -1678,6 +1736,7 @@ impl Session {
 
     /// Rutas que existen en el comando de cada prompt marcado que se ve (el que se escribe y
     /// los del historial): (fila de la pantalla, columna inicial, final exclusiva, `Tok::Path`).
+    /// En el que se escribe, también las órdenes que el shell no conoce (`Tok::Unknown`).
     /// Las relativas se miran contra la carpeta de la marca de su prompt. En el que se
     /// escribe solo hasta el cursor (ver `path_words`). Nada en una sesión ssh (no es este
     /// disco) ni sin la integración (sin marca no se sabe dónde empieza el comando).
@@ -1777,6 +1836,25 @@ impl Session {
         let mounts = crate::disk::mounts();
         let now = Instant::now();
         let mut out = Vec::new();
+        // Órdenes que no existen, solo en el prompt que se escribe (el que tiene `upto`).
+        let known = commands
+            .iter()
+            .any(|c| c.3.is_some())
+            .then(crate::complete::known_commands)
+            .flatten();
+        for (_, text, at, upto) in commands.iter().filter(|c| c.3.is_some()) {
+            let Some(known) = &known else { break };
+            let sets = known.sets();
+            for (from, to, word, typing) in command_words(text, *upto) {
+                if unknown_command(&word, typing, &sets) && !crate::complete::on_path(&word) {
+                    out.extend(
+                        split_rows(at, from, to)
+                            .into_iter()
+                            .map(|(row, a, b)| (row, a, b, Tok::Unknown)),
+                    );
+                }
+            }
+        }
         for (dir, text, at, upto) in commands {
             for (from, to, word, prefix) in path_words(&text, upto) {
                 let key = (dir.clone(), word, prefix);
@@ -2496,6 +2574,53 @@ mod tests {
             [(7, 14, "out.txt".into(), false)]
         );
         assert_eq!(words("A=1 ls src", None), [(7, 10, "src".into(), false)]);
+    }
+
+    #[test]
+    fn ordenes_del_prompt() {
+        let cmds = |s: &str, upto| command_words(&chars(s), upto);
+        assert_eq!(cmds("gti status", None), [(0, 3, "gti".into(), false)]);
+        // También tras `|`, `&&` y `;`, y tras una asignación; nunca opciones ni argumentos.
+        assert_eq!(
+            cmds("A=1 make -j4 && ./run.sh | grp x ; ls", None),
+            [
+                (4, 8, "make".into(), false),
+                (27, 30, "grp".into(), false),
+                (35, 37, "ls".into(), false)
+            ]
+        );
+        // Los separadores también cuentan pegados a las palabras.
+        assert_eq!(
+            cmds("ls; pwd|grep x&&cd 2>&1", None),
+            [
+                (0, 2, "ls".into(), false),
+                (4, 7, "pwd".into(), false),
+                (8, 12, "grep".into(), false),
+                (16, 18, "cd".into(), false)
+            ]
+        );
+        // Una ruta o lo que el shell expandiría no se juzga como orden.
+        assert!(cmds("./run.sh ; $EDITOR x ; ~/bin/x", None).is_empty());
+        // Hasta el cursor: la palabra a medias se marca como tal.
+        assert_eq!(cmds("gi", Some(2)), [(0, 2, "gi".into(), true)]);
+        assert_eq!(cmds("git status", Some(4)), [(0, 3, "git".into(), false)]);
+    }
+
+    #[test]
+    fn orden_desconocida() {
+        let known: std::collections::HashSet<String> =
+            ["git", "ls", "if"].iter().map(|s| s.to_string()).collect();
+        let names: std::collections::HashSet<String> = ["mifuncion".to_string()].into();
+        let known = [&known, &names];
+        assert!(unknown_command("gti", false, &known));
+        assert!(!unknown_command("git", false, &known));
+        assert!(!unknown_command("mifuncion", false, &known));
+        // A medias y principio de una conocida: todavía no.
+        assert!(!unknown_command("gi", true, &known));
+        assert!(!unknown_command("mif", true, &known));
+        assert!(unknown_command("gx", true, &known));
+        // Terminada (con espacio detrás) ya no es «a medias».
+        assert!(unknown_command("gi", false, &known));
     }
 
     #[test]

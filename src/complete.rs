@@ -1,7 +1,7 @@
 //! Sugerencias de archivos y carpetas para lo que se está tecleando en el prompt (Tab).
 //! Solo mira el disco: no ejecuta nada ni le pregunta al shell.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -471,6 +471,63 @@ fn commands() -> Arc<Vec<String>> {
         list.sort();
         list.dedup();
         list
+    })
+}
+
+/// Lo que el shell acepta como orden, para marcar las que no existen: `commands` (comandos,
+/// alias y órdenes internas) y `names` (funciones y palabras reservadas), ambos de la
+/// integración de zsh. `None` sin ella: con solo el PATH de Colibrí faltarían los alias y
+/// las funciones, y se marcarían de error.
+pub fn known_commands() -> Option<Known> {
+    static COMMANDS: Cache<Option<HashSet<String>>> = Mutex::new(None);
+    static NAMES: Cache<HashSet<String>> = Mutex::new(None);
+    let lines = |b: &[u8]| -> HashSet<String> {
+        String::from_utf8_lossy(b)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let commands = cached(&COMMANDS, "commands", |b| b.map(|b| lines(&b)));
+    commands.as_ref().as_ref()?;
+    let names = cached(&NAMES, "names", |b| {
+        b.map(|b| lines(&b)).unwrap_or_default()
+    });
+    Some(Known { commands, names })
+}
+
+/// Ver `known_commands`.
+pub struct Known {
+    commands: Arc<Option<HashSet<String>>>,
+    names: Arc<HashSet<String>>,
+}
+
+impl Known {
+    pub fn sets(&self) -> Vec<&HashSet<String>> {
+        self.commands
+            .as_ref()
+            .iter()
+            .chain([&*self.names])
+            .collect()
+    }
+}
+
+/// ¿Hay un ejecutable con ese nombre en alguna carpeta del PATH del shell (las de las rutas
+/// de `command_paths`)? La lista de comandos solo se reescribe cuando cambia el PATH: algo
+/// recién instalado aún no está en ella, y no hay que marcarlo como inexistente.
+pub fn on_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if name.is_empty() || name.contains('/') {
+        return false;
+    }
+    let paths = command_paths();
+    let dirs: HashSet<&Path> = paths
+        .values()
+        .filter_map(|p| Path::new(p).parent())
+        .collect();
+    dirs.into_iter().any(|d| {
+        std::fs::metadata(d.join(name))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
 }
 
