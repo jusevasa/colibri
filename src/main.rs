@@ -593,7 +593,7 @@ impl App {
                 .bindings
                 .iter()
                 .find(|(c, _, _)| *c == cmd)
-                .map(|(_, sc, _)| sc.clone())
+                .map(|(_, sc, _)| *sc)
         };
         let cmd = |title: &str, c: Cmd| Entry::item(title, Action::Cmd(c), sc(c));
         let fixed = |text: &str| Shortcut::parse(text);
@@ -2097,10 +2097,10 @@ impl App {
                 ui.scope_id().with(("tab", s.id)),
                 Sense::click_and_drag(),
             );
-            if resp.drag_started() {
-                if let Some(px) = pointer_x {
-                    grabbed = Some((i, s.id, px - rect.left()));
-                }
+            if resp.drag_started()
+                && let Some(px) = pointer_x
+            {
+                grabbed = Some((i, s.id, px - rect.left()));
             }
             let hovered = resp.hovered() && (self.w.drag_tab.is_none() || dragging);
             // Encima de las demás mientras se mueve (arrastrada, o la activa deslizándose).
@@ -2684,7 +2684,7 @@ impl App {
             })
             .collect();
         if self.proc_sort_mem {
-            procs.sort_by(|a, b| b.mem.cmp(&a.mem));
+            procs.sort_by_key(|p| std::cmp::Reverse(p.mem));
         } else {
             procs.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
         }
@@ -2885,12 +2885,12 @@ impl App {
                 ctx.copy_text(url.clone());
             }
             if web && button(ui, Icon::External, tx.open_browser) {
-                spawn_detached("/usr/bin/open", &[url.clone()]);
+                spawn_detached("/usr/bin/open", std::slice::from_ref(&url));
             }
-            if let Some(tab) = owner {
-                if button(ui, Icon::Arrow, tx.go_to_tab) {
-                    self.select(tab);
-                }
+            if let Some(tab) = owner
+                && button(ui, Icon::Arrow, tx.go_to_tab)
+            {
+                self.select(tab);
             }
             reserved = rect.right() - x - 6.0;
         }
@@ -3240,10 +3240,10 @@ impl shell::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
-        if self.w.focused {
-            if let Some(s) = self.w.sessions.get_mut(self.w.active) {
-                s.unseen = false;
-            }
+        if self.w.focused
+            && let Some(s) = self.w.sessions.get_mut(self.w.active)
+        {
+            s.unseen = false;
         }
 
         // El icono del Dock lleva cuántas pestañas terminaron sin que las hayas visto.
@@ -3932,15 +3932,10 @@ fn install_fonts(ctx: &egui::Context, cfg: &Config) {
             };
             if let Some(blob) = blob {
                 let mut data = FontData::from_blob(blob, *index);
-                if let Some(w) = weight {
-                    if data
-                        .variation_axes()
-                        .iter()
-                        .any(|axis| axis.tag.to_string() == "wght")
-                    {
-                        data.tweak.coords =
-                            egui::epaint::text::VariationCoords::new([(b"wght", *w)]);
-                    }
+                if let Some(w) = weight
+                    && data.variation_axes().iter().any(|axis| axis.tag == "wght")
+                {
+                    data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", *w)]);
                 }
                 defs.font_data.insert(name.to_string(), Arc::new(data));
                 return true;
@@ -3998,10 +3993,8 @@ fn install_fonts(ctx: &egui::Context, cfg: &Config) {
         FontFamily::Name("term-bold".into()),
         chain(has_bold.then_some("term-bold")),
     );
-    if has_symbols {
-        if let Some(prop) = defs.families.get_mut(&FontFamily::Proportional) {
-            prop.push("term-symbols".into());
-        }
+    if has_symbols && let Some(prop) = defs.families.get_mut(&FontFamily::Proportional) {
+        prop.push("term-symbols".into());
     }
     ctx.set_fonts(defs);
 }

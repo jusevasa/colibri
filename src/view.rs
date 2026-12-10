@@ -568,17 +568,18 @@ fn show_grid(
                 }
                 _ => {
                     painter.rect_filled(cell, 0.0, cursor_color);
-                    if let Some((c, bold)) = cursor_cell_fg {
-                        if c != ' ' && c != '\0' {
-                            let font = if bold { m.bold.clone() } else { m.font.clone() };
-                            painter.text(
-                                min + Vec2::new(0.0, m.text_dy),
-                                Align2::LEFT_TOP,
-                                c,
-                                font,
-                                pal.bg,
-                            );
-                        }
+                    if let Some((c, bold)) = cursor_cell_fg
+                        && c != ' '
+                        && c != '\0'
+                    {
+                        let font = if bold { m.bold.clone() } else { m.font.clone() };
+                        painter.text(
+                            min + Vec2::new(0.0, m.text_dy),
+                            Align2::LEFT_TOP,
+                            c,
+                            font,
+                            pal.bg,
+                        );
                     }
                 }
             }
@@ -2184,6 +2185,119 @@ fn report_mouse(
     }
 }
 
+fn key_bytes(key: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    let modified = m.shift || m.alt || m.ctrl;
+    let mod_param = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
+    let csi = |letter: char| -> Vec<u8> {
+        if modified {
+            format!("\x1b[1;{mod_param}{letter}").into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{letter}").into_bytes()
+        } else {
+            format!("\x1b[{letter}").into_bytes()
+        }
+    };
+    let tilde = |n: u8| -> Vec<u8> {
+        if modified {
+            format!("\x1b[{n};{mod_param}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        }
+    };
+
+    // Atajos estilo macOS para moverse en la línea.
+    if m.mac_cmd {
+        return match key {
+            // Con Shift: seleccionar hasta el principio o el final (Shift+Inicio/Fin).
+            Key::ArrowLeft if m.shift => Some(b"\x1b[1;2H".to_vec()),
+            Key::ArrowRight if m.shift => Some(b"\x1b[1;2F".to_vec()),
+            Key::ArrowLeft => Some(vec![0x01]),
+            Key::ArrowRight => Some(vec![0x05]),
+            Key::Backspace => Some(vec![0x15]),
+            _ => None,
+        };
+    }
+    if m.alt && !m.ctrl && !m.shift {
+        match key {
+            Key::ArrowLeft => return Some(b"\x1bb".to_vec()),
+            Key::ArrowRight => return Some(b"\x1bf".to_vec()),
+            Key::Backspace => return Some(b"\x1b\x7f".to_vec()),
+            Key::Delete => return Some(b"\x1bd".to_vec()),
+            _ => {}
+        }
+    }
+
+    let out = match key {
+        Key::Enter => {
+            // Shift+Enter / Alt+Enter = salto de línea en Claude Code y similares.
+            if m.shift || m.alt {
+                b"\x1b\r".to_vec()
+            } else {
+                vec![b'\r']
+            }
+        }
+        Key::Tab => {
+            if m.shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                vec![b'\t']
+            }
+        }
+        Key::Backspace => {
+            if m.ctrl {
+                vec![0x08]
+            } else {
+                vec![0x7f]
+            }
+        }
+        Key::Escape => vec![0x1b],
+        Key::ArrowUp => csi('A'),
+        Key::ArrowDown => csi('B'),
+        Key::ArrowRight => csi('C'),
+        Key::ArrowLeft => csi('D'),
+        Key::Home => csi('H'),
+        Key::End => csi('F'),
+        Key::Insert => tilde(2),
+        Key::Delete => tilde(3),
+        Key::PageUp => tilde(5),
+        Key::PageDown => tilde(6),
+        Key::F1 => b"\x1bOP".to_vec(),
+        Key::F2 => b"\x1bOQ".to_vec(),
+        Key::F3 => b"\x1bOR".to_vec(),
+        Key::F4 => b"\x1bOS".to_vec(),
+        Key::F5 => tilde(15),
+        Key::F6 => tilde(17),
+        Key::F7 => tilde(18),
+        Key::F8 => tilde(19),
+        Key::F9 => tilde(20),
+        Key::F10 => tilde(21),
+        Key::F11 => tilde(23),
+        Key::F12 => tilde(24),
+        _ if m.ctrl => {
+            let byte = match key {
+                Key::Space => 0,
+                Key::OpenBracket => 27,
+                Key::Backslash => 28,
+                Key::CloseBracket => 29,
+                Key::Slash | Key::Minus => 31,
+                _ => {
+                    let name = key.name();
+                    let b = name.as_bytes();
+                    if b.len() == 1 && b[0].is_ascii_uppercase() {
+                        b[0] - b'A' + 1
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            if m.alt { vec![0x1b, byte] } else { vec![byte] }
+        }
+        _ => return None,
+    };
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     /// Mover el ratón por la rejilla solo pide pasada si algo puede cambiar: si sale o entra
@@ -2607,117 +2721,4 @@ mod tests {
         );
         assert!(mouse_seq(0, 300, 1, true, false).is_none());
     }
-}
-
-fn key_bytes(key: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
-    let app_cursor = mode.contains(TermMode::APP_CURSOR);
-    let modified = m.shift || m.alt || m.ctrl;
-    let mod_param = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
-    let csi = |letter: char| -> Vec<u8> {
-        if modified {
-            format!("\x1b[1;{mod_param}{letter}").into_bytes()
-        } else if app_cursor {
-            format!("\x1bO{letter}").into_bytes()
-        } else {
-            format!("\x1b[{letter}").into_bytes()
-        }
-    };
-    let tilde = |n: u8| -> Vec<u8> {
-        if modified {
-            format!("\x1b[{n};{mod_param}~").into_bytes()
-        } else {
-            format!("\x1b[{n}~").into_bytes()
-        }
-    };
-
-    // Atajos estilo macOS para moverse en la línea.
-    if m.mac_cmd {
-        return match key {
-            // Con Shift: seleccionar hasta el principio o el final (Shift+Inicio/Fin).
-            Key::ArrowLeft if m.shift => Some(b"\x1b[1;2H".to_vec()),
-            Key::ArrowRight if m.shift => Some(b"\x1b[1;2F".to_vec()),
-            Key::ArrowLeft => Some(vec![0x01]),
-            Key::ArrowRight => Some(vec![0x05]),
-            Key::Backspace => Some(vec![0x15]),
-            _ => None,
-        };
-    }
-    if m.alt && !m.ctrl && !m.shift {
-        match key {
-            Key::ArrowLeft => return Some(b"\x1bb".to_vec()),
-            Key::ArrowRight => return Some(b"\x1bf".to_vec()),
-            Key::Backspace => return Some(b"\x1b\x7f".to_vec()),
-            Key::Delete => return Some(b"\x1bd".to_vec()),
-            _ => {}
-        }
-    }
-
-    let out = match key {
-        Key::Enter => {
-            // Shift+Enter / Alt+Enter = salto de línea en Claude Code y similares.
-            if m.shift || m.alt {
-                b"\x1b\r".to_vec()
-            } else {
-                vec![b'\r']
-            }
-        }
-        Key::Tab => {
-            if m.shift {
-                b"\x1b[Z".to_vec()
-            } else {
-                vec![b'\t']
-            }
-        }
-        Key::Backspace => {
-            if m.ctrl {
-                vec![0x08]
-            } else {
-                vec![0x7f]
-            }
-        }
-        Key::Escape => vec![0x1b],
-        Key::ArrowUp => csi('A'),
-        Key::ArrowDown => csi('B'),
-        Key::ArrowRight => csi('C'),
-        Key::ArrowLeft => csi('D'),
-        Key::Home => csi('H'),
-        Key::End => csi('F'),
-        Key::Insert => tilde(2),
-        Key::Delete => tilde(3),
-        Key::PageUp => tilde(5),
-        Key::PageDown => tilde(6),
-        Key::F1 => b"\x1bOP".to_vec(),
-        Key::F2 => b"\x1bOQ".to_vec(),
-        Key::F3 => b"\x1bOR".to_vec(),
-        Key::F4 => b"\x1bOS".to_vec(),
-        Key::F5 => tilde(15),
-        Key::F6 => tilde(17),
-        Key::F7 => tilde(18),
-        Key::F8 => tilde(19),
-        Key::F9 => tilde(20),
-        Key::F10 => tilde(21),
-        Key::F11 => tilde(23),
-        Key::F12 => tilde(24),
-        _ if m.ctrl => {
-            let byte = match key {
-                Key::Space => 0,
-                Key::OpenBracket => 27,
-                Key::Backslash => 28,
-                Key::CloseBracket => 29,
-                Key::Slash | Key::Minus => 31,
-                _ => {
-                    let name = key.name();
-                    let b = name.as_bytes();
-                    if b.len() == 1 && b[0].is_ascii_uppercase() {
-                        b[0] - b'A' + 1
-                    } else {
-                        return None;
-                    }
-                }
-            };
-            if m.alt { vec![0x1b, byte] } else { vec![byte] }
-        }
-        _ => return None,
-    };
-    Some(out)
 }

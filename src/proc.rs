@@ -129,14 +129,14 @@ pub fn args(pid: i32) -> Vec<String> {
 
 /// "~/Dev/proyecto" en lugar de "/Users/yo/Dev/proyecto".
 pub fn pretty_path(p: &std::path::Path) -> String {
-    if let Some(home) = dirs::home_dir() {
-        if let Ok(rest) = p.strip_prefix(&home) {
-            return if rest.as_os_str().is_empty() {
-                "~".into()
-            } else {
-                format!("~/{}", rest.display())
-            };
-        }
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rest) = p.strip_prefix(&home)
+    {
+        return if rest.as_os_str().is_empty() {
+            "~".into()
+        } else {
+            format!("~/{}", rest.display())
+        };
     }
     p.display().to_string()
 }

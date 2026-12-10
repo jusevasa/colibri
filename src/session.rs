@@ -2135,10 +2135,9 @@ impl Session {
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_digit())
+                    && let Some(arg0) = proc::args(fg).first()
                 {
-                    if let Some(arg0) = proc::args(fg).first() {
-                        self.fg_name = arg0.rsplit('/').next().unwrap_or(arg0).to_string();
-                    }
+                    self.fg_name = arg0.rsplit('/').next().unwrap_or(arg0).to_string();
                 }
                 // ¿Sesión remota? Se mira el proceso en primer plano y sus padres hasta el
                 // shell: `sshpass … ssh`, o lo que el propio ssh lance en local.

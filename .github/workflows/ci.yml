@@ -33,10 +33,9 @@ jobs:
       - name: Formato
         run: cargo fmt --check
 
-      # Aún hay avisos antiguos: se enseñan sin hacer fallar el CI. Cuando se limpien,
-      # pasar a `cargo clippy --all-targets -- -D warnings`.
+      # Sin avisos: cualquiera hace fallar el CI.
       - name: Clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Pruebas
         run: cargo test -- --skip metal_

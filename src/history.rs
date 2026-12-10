@@ -27,10 +27,10 @@ pub struct Entry {
 /// Colibrí, del más antiguo al más reciente) va primero: zsh puede no haberlo guardado aún.
 pub fn load(shell: &str, typed: &[String]) -> Vec<Entry> {
     let mut all: Vec<Entry> = Vec::new();
-    if let Some((path, kind)) = source(shell) {
-        if let Some(bytes) = tail(&path) {
-            all = parse(&bytes, kind);
-        }
+    if let Some((path, kind)) = source(shell)
+        && let Some(bytes) = tail(&path)
+    {
+        all = parse(&bytes, kind);
     }
     all.extend(typed.iter().map(|cmd| Entry {
         cmd: cmd.clone(),
