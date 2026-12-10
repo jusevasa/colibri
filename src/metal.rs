@@ -329,6 +329,16 @@ impl Flight {
         }
     }
 
+    /// Si con `limit` cuadros en vuelo y `refresh` de espera tras presentar (dos drawables)
+    /// este cuadro tendría que esperar.
+    fn would_wait(&self, limit: usize, now: f64, refresh: Duration) -> bool {
+        if self.in_flight.load(Ordering::SeqCst) >= limit {
+            return true;
+        }
+        let shown = f64::from_bits(self.shown_at.load(Ordering::SeqCst));
+        shown > 0.0 && shown + refresh.as_secs_f64() > now
+    }
+
     /// Apunta cuándo salió en pantalla un cuadro (desde el manejador de «presentado»).
     fn shown(&self, at: f64) {
         self.shown_at.store(at.to_bits(), Ordering::SeqCst);
@@ -1084,7 +1094,8 @@ pub struct Painter {
     shown: Vec<u8>,
     /// La del cuadro en curso (se reutiliza la memoria).
     next: Vec<u8>,
-    /// La capa pasó por el modo fluido y puede quedarle un tercer drawable (`trim`).
+    /// En el modo fluido salió algún cuadro que con dos drawables habría esperado: la capa
+    /// puede tener un tercero que soltar (`trim`).
     extra: bool,
 }
 
@@ -1161,15 +1172,20 @@ impl Painter {
         })
     }
 
+    /// La vista de la ventana (su capa lleva la de Metal y la de los anillos, `ring.rs`).
+    pub fn view(&self) -> &NSView {
+        &self.view
+    }
+
     /// Modo fluido: mientras algo se anima (una pestaña que se desliza o se arrastra, un
     /// cuadro que aparece), la capa admite un tercer drawable y los cuadros salen a la
     /// frecuencia de la pantalla. Fuera de eso vuelve a 2. La capa solo crea el tercero
-    /// cuando de verdad hay dos cuadros en vuelo; al acabar lo suelta `trim`.
+    /// cuando de verdad hay dos cuadros en vuelo; lo suelta `trim` un rato después de acabar
+    /// (`shell::TRIM_AFTER`).
     pub fn set_smooth(&mut self, on: bool) {
         let want = if on { smooth_count() } else { drawable_count() };
         if self.layer.maximumDrawableCount() != want {
             self.layer.setMaximumDrawableCount(want);
-            self.extra |= want > drawable_count();
         }
     }
 
@@ -1454,6 +1470,20 @@ impl Painter {
             // prueba otra vez. Si la capa de verdad no tiene drawable, `nextDrawable`
             // devuelve nil al segundo y no se reintenta hasta pasado otro plazo.
             Gate::Stale => self.flight.reset(),
+        }
+        // En modo fluido, un cuadro que con dos drawables habría esperado puede hacer que la
+        // capa cree el tercero: solo entonces hay algo que soltar al acabar (`trim`). Antes se
+        // soltaba siempre, y tras cada pausa al escribir la tecla siguiente creaba un drawable
+        // nuevo a tamaño de ventana.
+        let max = self.layer.maximumDrawableCount();
+        if max > drawable_count()
+            && self.flight.would_wait(
+                drawable_limit(drawable_count()),
+                CACurrentMediaTime(),
+                self.refresh(),
+            )
+        {
+            self.extra = true;
         }
         self.last_try = Instant::now();
         let next = self.layer.nextDrawable();
@@ -1953,6 +1983,28 @@ mod tests {
         // Sin drawable libre manda la cuenta, no el refresco.
         let _a = flight.ticket();
         assert_eq!(flight.gate(1, recent, 100.003, refresh), Gate::Busy);
+    }
+
+    /// En modo fluido la capa solo crea el tercer drawable (y `trim` solo tiene algo que
+    /// soltar) si un cuadro sale antes de lo que dejarían dos: con otro en vuelo o antes del
+    /// refresco que libera el que estaba en pantalla. Al escribir (un cuadro por tecla, con
+    /// pausas) no llega a crearse: soltar los drawables tras cada pausa obligaba a crear uno
+    /// nuevo a tamaño de ventana con la tecla siguiente.
+    #[test]
+    fn metal_el_tercer_drawable_solo_cuenta_si_un_cuadro_se_adelanta() {
+        let flight = Flight::new(Arc::new(|| {}));
+        let refresh = Duration::from_micros(16_667);
+        assert!(!flight.would_wait(1, 100.0, refresh));
+        flight.shown(100.0);
+        // Antes del refresco siguiente a la presentación: con dos, esperaría.
+        assert!(flight.would_wait(1, 100.005, refresh));
+        // La tecla siguiente, 100 ms después: el drawable de antes ya está libre.
+        assert!(!flight.would_wait(1, 100.1, refresh));
+        // Con otro cuadro en vuelo, también esperaría.
+        let _a = flight.ticket();
+        assert!(flight.would_wait(1, 100.1, refresh));
+        // Solo mira: no deja pedido ningún aviso, como `free` cuando se salta un cuadro.
+        assert!(!flight.skipped.load(Ordering::SeqCst));
     }
 
     /// Un cuadro idéntico al que ya se ve no se presenta (ni GPU ni servidor de ventanas), así

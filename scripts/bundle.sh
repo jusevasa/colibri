@@ -46,6 +46,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$BUILD</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <!-- malloc devuelve al sistema la memoria que se libera (al cerrar pestañas con mucha
+       salida la huella vuelve a la de reposo). Solo para Colibrí: main la quita del entorno al
+       arrancar, para que no la hereden las pestañas. Launch Services la pone al abrir la app
+       desde Finder, el Dock u open (también «Actualizar»); no al lanzar el binario a mano. -->
+  <key>LSEnvironment</key><dict>
+    <key>MallocSpaceEfficient</key><string>1</string>
+  </dict>
   <!-- Idiomas de la interfaz (src/i18n): sin declararlos, macOS no ofrece Colibrí en
        Ajustes → General → Idioma y región → Aplicaciones. -->
   <key>CFBundleDevelopmentRegion</key><string>es</string>

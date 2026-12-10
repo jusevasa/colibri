@@ -980,6 +980,9 @@ pub struct Session {
     /// pestaña, al cambiar el agente y en cada cambio de `busy`.
     pub state_since: Instant,
     last_input: Instant,
+    /// Cuándo volviste a ver esta pestaña con la ventana al frente (`wake_cursor`): el
+    /// parpadeo cuenta desde aquí o desde la última tecla, lo más reciente.
+    cursor_wake: Instant,
     last_active_output: Instant,
     streak_start: Instant,
     /// Cuándo terminó la última tarea (para el panel y el salto).
@@ -1169,6 +1172,7 @@ impl Session {
             busy_since: now,
             state_since: now,
             last_input: old,
+            cursor_wake: now,
             last_active_output: old,
             streak_start: old,
             finished_at: None,
@@ -1950,9 +1954,15 @@ impl Session {
         }
     }
 
-    /// Tiempo desde la última tecla (el cursor no parpadea mientras se escribe).
+    /// Tiempo desde la última tecla o desde que volviste a la pestaña (`wake_cursor`): el
+    /// cursor no parpadea mientras se escribe y deja de hacerlo tras un rato sin teclear.
     pub fn since_input(&self) -> Duration {
-        self.last_input.elapsed()
+        self.last_input.max(self.cursor_wake).elapsed()
+    }
+
+    /// Vuelve a empezar el parpadeo: la ventana recibió el foco o enseña esta pestaña.
+    pub fn wake_cursor(&mut self) {
+        self.cursor_wake = Instant::now();
     }
 
     /// Informes de ratón: van al programa sin mover el scroll.

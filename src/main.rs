@@ -25,6 +25,7 @@ mod ports;
 mod proc;
 mod procs;
 mod recent;
+mod ring;
 mod session;
 mod shell;
 mod state;
@@ -73,6 +74,12 @@ impl egui::DroppedFile for Dropped {
 }
 
 fn main() -> Result<(), String> {
+    // `MallocSpaceEfficient=1` (`LSEnvironment` del Info.plist, scripts/bundle.sh): malloc
+    // devuelve al sistema lo que se libera, en vez de guardarlo para después. malloc ya lo
+    // leyó al arrancar el proceso; se quita del entorno para que no lo hereden los shells de
+    // las pestañas ni lo que se lance desde ellas.
+    // SAFETY: lo primero de `main`, antes de crear ningún hilo.
+    unsafe { std::env::remove_var("MallocSpaceEfficient") };
     i18n::init();
     let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
     // Con la entrada de texto del sistema activa (hace falta para ver las teclas muertas),
@@ -290,6 +297,9 @@ struct App {
     script_keys: Vec<(egui::Key, egui::Modifiers)>,
     /// Solo para pruebas: eventos de puntero del guion (`press`, `moveto`, `release`).
     script_pointer: Vec<egui::Event>,
+    /// Solo para pruebas: rueda continua del guion (`wheel`): puntos por segundo, hasta
+    /// cuándo y cuándo se mandó la última.
+    script_wheel: Option<(f32, Instant, Instant)>,
     /// Archivos que el guion suelta sobre la ventana (`drop`).
     script_drops: Vec<PathBuf>,
     /// Número que lleva ahora el icono del Dock: pestañas que terminaron sin verse.
@@ -351,6 +361,9 @@ pub struct Win {
     window_movable: Option<bool>,
     /// Zona de la terminal en el último cuadro (para que las listas usen todo su ancho).
     pub term_rect: Rect,
+    /// Pestaña que enseñaba la terminal en el último cuadro y si la ventana tenía el foco
+    /// (`view::cursor_woke`: al cambiar, el cursor vuelve a parpadear).
+    cursor_key: Option<(u64, bool)>,
     /// Posición y tamaño de la ventana (`[x, y, ancho, alto]` en puntos), para guardarla.
     frame: Option<[f32; 4]>,
     /// Título puesto a la ventana (el de su pestaña activa: lo enseña el menú Ventana).
@@ -416,6 +429,7 @@ impl Win {
             preview: None,
             window_movable: None,
             term_rect: Rect::NOTHING,
+            cursor_key: None,
             frame: None,
             title: String::new(),
         }
@@ -480,6 +494,7 @@ impl App {
             assume_brew: None,
             script_keys: Vec::new(),
             script_pointer: Vec::new(),
+            script_wheel: None,
             script_drops: Vec::new(),
             badge: 0,
             secure: false,
@@ -1654,6 +1669,10 @@ impl App {
         } else {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
+        // La rueda continua llega a unos 120 Hz, como la del sistema.
+        if self.script_wheel.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
         let step = script.next();
         if script.done() && step.is_none() {
             self.script = None;
@@ -1815,6 +1834,15 @@ impl App {
                         .lock()
                         .scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
                 }
+            }
+            Some(debug::Step::Wheel(rate, ms)) => {
+                let now = Instant::now();
+                self.script_wheel = Some((rate, now + Duration::from_millis(ms), now));
+                // Dedos sobre el trackpad: egui no suaviza la rueda (iría con retraso).
+                self.script_pointer
+                    .push(egui::Event::PointerMoved(self.w.term_rect.center()));
+                self.script_pointer
+                    .push(script_wheel_event(0.0, egui::TouchPhase::Start));
             }
             Some(debug::Step::Update) => self.force_update = !self.force_update,
             Some(debug::Step::UpdateAvailable(version, brew)) => {
@@ -2050,6 +2078,9 @@ impl App {
             // `Middle` y no `Foreground`: los menús emergentes (clic derecho) van en
             // `Foreground` y esta capa, creada después, los tapaba.
             let p = &if dragging || (active && !in_slot) {
+                // Tapa las insignias de las pestañas por las que pasa: ahí sus puntos los
+                // pinta egui, debajo (`ring::cover`).
+                ring::cover(&ctx, rect.expand(2.0));
                 ui.painter().clone().with_layer_id(egui::LayerId::new(
                     egui::Order::Middle,
                     egui::Id::unique("tab-drag"),
@@ -2978,6 +3009,13 @@ impl shell::App for App {
     }
 
     fn raw_input_hook(&mut self, win: WindowId, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Para medir con la ventana «al frente» sin activarla (`COLIBRI_FOCUSED`).
+        if debug::forced_focus() {
+            raw.focused = true;
+            if let Some(viewport) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+                viewport.focused = Some(true);
+            }
+        }
         // Lo que simula el guion y lo elegido en la barra de menús entra por la ventana del
         // frente.
         if self.front == Some(win) {
@@ -2989,6 +3027,23 @@ impl shell::App for App {
                 }
             }
             raw.events.append(&mut self.script_pointer);
+            // Como mucho cada 8 ms (unos 120 Hz, como los del sistema): uno por pasada haría
+            // que cada pasada pidiera otra en el acto.
+            if let Some((rate, until, last)) = self.script_wheel
+                && last.elapsed() >= Duration::from_millis(8)
+            {
+                let now = Instant::now();
+                let dt = now.min(until).saturating_duration_since(last).as_secs_f32();
+                raw.events
+                    .push(egui::Event::PointerMoved(self.w.term_rect.center()));
+                raw.events
+                    .push(script_wheel_event(rate * dt, egui::TouchPhase::Move));
+                self.script_wheel = (now < until).then_some((rate, until, now));
+                if now >= until {
+                    raw.events
+                        .push(script_wheel_event(0.0, egui::TouchPhase::End));
+                }
+            }
             for path in self.script_drops.drain(..) {
                 raw.dropped_files.push(std::sync::Arc::new(Dropped(path)));
             }
@@ -3372,6 +3427,10 @@ impl shell::App for App {
             .show(ui, |ui| {
                 self.w.term_rect = ui.max_rect();
                 if let Some(s) = self.w.sessions.get_mut(self.w.active) {
+                    let key = (s.id, focused);
+                    if view::cursor_woke(self.w.cursor_key.replace(key), key) {
+                        s.wake_cursor();
+                    }
                     if let Some((_, info)) = &chips {
                         s.stamp_prompt(
                             info.as_ref().map(|i| i.branch.as_str()),
@@ -3415,11 +3474,13 @@ impl shell::App for App {
             self.open_picker(&ctx, chip, rect.left_bottom());
         }
 
-        // Con un agente trabajando, sus puntos giran sin saltos (20 cuadros/s) con la ventana
-        // al frente y a saltos sin el foco (4 cuadros/s); si solo trabaja otra cosa, la luna
-        // avanza a saltos con un refresco pausado. `ui()`
-        // no corre con la ventana minimizada, así que una ventana que no se ve no pide nada.
-        // El panel de agentes enseña también los de las otras ventanas: sus puntos giran aquí.
+        // Los puntos de un agente trabajando los anima Core Animation sin pedir cuadros
+        // (`ring.rs`). Cuando los pinta egui (la insignia se mueve, algo la tapa, una captura),
+        // giran sin saltos (20 cuadros/s) con la ventana al frente y a saltos sin el foco
+        // (4 cuadros/s). Si solo trabaja otra cosa, la luna avanza a saltos con un refresco
+        // pausado; el mismo refresco pone al día el panel de agentes, que enseña también los
+        // de las otras ventanas. `ui()` no corre con la ventana minimizada, así que una
+        // ventana que no se ve no pide nada.
         let sessions = &self.w.sessions;
         let elsewhere = self.show_agents
             && self
@@ -3427,12 +3488,23 @@ impl shell::App for App {
                 .values()
                 .flat_map(|w| w.sessions.iter())
                 .any(|s| s.busy && s.agent.is_some());
-        let agent_busy = elsewhere || sessions.iter().any(|s| s.busy && s.agent.is_some());
-        let now = ctx.input(|i| i.time);
+        let any_busy = elsewhere || sessions.iter().any(|s| s.busy);
         let focused = self.w.focused;
-        if let Some(t) = tick_for(agent_busy, sessions.iter().any(|s| s.busy), now, focused) {
+        let egui_ring = ring::painted_by_egui(&ctx);
+        if let Some(t) = tick_for(egui_ring, any_busy, ring::clock(), focused) {
             ctx.request_repaint_after(t);
         }
+    }
+}
+
+/// Rueda de trackpad del guion (`wheel`), en puntos hacia abajo (sube por el historial).
+fn script_wheel_event(dy: f32, phase: egui::TouchPhase) -> egui::Event {
+    egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, dy),
+        phase,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers: egui::Modifiers::NONE,
     }
 }
 
@@ -3998,15 +4070,17 @@ fn badged_icon(
     p.circle_filled(b, br + 1.0, surface);
     match badge {
         Badge::Working(ink) => {
-            let (t, focused) = p
-                .ctx()
-                .input(|i| (i.time, i.viewport().focused.unwrap_or(true)));
-            let head = ring_angle(t, focused);
-            for k in 0..BADGE_DOTS {
-                let a = std::f32::consts::TAU * k as f32 / BADGE_DOTS as f32;
-                let at = b + Vec2::new(a.cos(), a.sin()) * (br * 0.62);
-                let alpha = dot_alpha(k, BADGE_DOTS, head);
-                p.circle_filled(at, br * 0.18, ink.gamma_multiply(alpha));
+            let focused = p.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+            // Quieta y a la vista, los puntos los anima Core Animation sin pedir cuadros
+            // (`ring.rs`); si no, se pintan aquí, con el mismo reloj y la misma curva.
+            if !ring::claim(p, b, br, ink, ring_period(focused)) {
+                let head = ring_angle(ring::clock(), focused);
+                for k in 0..BADGE_DOTS {
+                    let a = std::f32::consts::TAU * k as f32 / BADGE_DOTS as f32;
+                    let at = b + Vec2::new(a.cos(), a.sin()) * (br * ring::RING);
+                    let alpha = dot_alpha(k, BADGE_DOTS, head);
+                    p.circle_filled(at, br * ring::DOT, ink.gamma_multiply(alpha));
+                }
             }
         }
         Badge::Done(color) => {

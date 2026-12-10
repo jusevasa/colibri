@@ -54,6 +54,12 @@ pub enum Step {
     Minimize,
     /// Sube (positivo) o baja (negativo) por el historial de la pestaña activa.
     Scroll(i32),
+    /// Desplaza como un trackpad durante un rato: `wheel <puntos/s> <ms>` (positivo sube),
+    /// con el puntero en el centro de la terminal y por el mismo camino que la rueda
+    /// (`view::handle_input`). Como el sistema, manda la rueda a unos 120 Hz aunque la app
+    /// no pinte a ese ritmo: lo que llega entre dos pasadas se suma en la siguiente. No
+    /// bloquea: el paso siguiente empieza a la vez (detrás, un `wait` de al menos `ms`).
+    Wheel(f32, u64),
     /// Muestra u oculta el botón «Actualizar» sin que haya una compilación nueva.
     Update,
     /// Simula lo que encontraría «Buscar actualizaciones» sin conectarse:
@@ -122,6 +128,10 @@ impl Script {
                     "drop" => Step::Drop(arg.to_string()),
                     "minimize" => Step::Minimize,
                     "scroll" => Step::Scroll(arg.parse().ok()?),
+                    "wheel" => {
+                        let (rate, ms) = arg.split_once(' ')?;
+                        Step::Wheel(rate.parse().ok()?, ms.parse().ok()?)
+                    }
                     "update" if arg == "none" => Step::UpdateAvailable(None, false),
                     "update" if arg.starts_with("available ") => {
                         let mut words = arg.split_whitespace().skip(1);
@@ -190,16 +200,36 @@ pub mod timing {
     }
 }
 
+/// `COLIBRI_FOCUSED` (solo con `COLIBRI_SCRIPT`): la ventana del guion se comporta como si
+/// tuviera el foco (parpadeo del cursor, indicador de «trabajando» a 20 cuadros/s) sin
+/// activarse ni quitarle el teclado a nadie. Sirve para medir lo que pasa con Colibrí al
+/// frente: la ventana del guion no se pone al frente sola (ver `shell::run`).
+pub fn forced_focus() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("COLIBRI_SCRIPT").is_some()
+            && std::env::var_os("COLIBRI_FOCUSED").is_some()
+    })
+}
+
+/// Con `COLIBRI_FPS` definida se escriben en stderr las cifras de los cuadros (`count_frame`)
+/// y cuántos anillos anima Core Animation (`ring::Overlay`).
+pub fn fps_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("COLIBRI_FPS").is_some())
+}
+
 /// Con `COLIBRI_FPS` definida, escribe en stderr cuántos cuadros se pintaron cada segundo
 /// (solo los segundos en que hubo alguno). Sirve para ver si algo repinta de más.
 pub fn count_frame() {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
-    static ON: OnceLock<bool> = OnceLock::new();
     static START: OnceLock<Instant> = OnceLock::new();
     static SECOND: AtomicU64 = AtomicU64::new(0);
     static FRAMES: AtomicU64 = AtomicU64::new(0);
-    if !*ON.get_or_init(|| std::env::var_os("COLIBRI_FPS").is_some()) {
+    if !fps_enabled() {
         return;
     }
     let second = START.get_or_init(Instant::now).elapsed().as_secs();

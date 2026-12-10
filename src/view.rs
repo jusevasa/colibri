@@ -99,6 +99,46 @@ pub fn show(
     crate::debug::timing::add(&crate::debug::timing::GRID, t.elapsed());
 }
 
+/// Sin teclear durante este tiempo el cursor deja de parpadear y se queda encendido, como
+/// `cursor_stop_blinking_after` de kitty (15 s por defecto): parpadear exige repintar la
+/// ventana dos veces por segundo y, con ella al frente y nadie escribiendo, eso no se acababa
+/// nunca (y el drawable de reserva no se soltaba). Múltiplo de un segundo, para que el último
+/// cambio deje el cursor encendido.
+const BLINK_STOP: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Parpadeo del cursor: si se ve en esta pasada y dentro de cuánto pedir la siguiente. Fijo
+/// mientras se escribe y medio segundo después; luego alterna cada 500 ms hasta `BLINK_STOP`
+/// (cuenta desde la última tecla o desde que volviste a la pestaña, `cursor_woke`), y desde
+/// ahí se queda encendido sin pedir nada. Solo pide cuadros
+/// con el parpadeo activado, la ventana al frente y el cursor pintado aquí (`drawn`): oculto
+/// por el programa (Claude Code oculta el de la terminal y pinta el suyo) o fuera de la
+/// pantalla, parpadear no cambia ningún píxel. Antes se pedían igual: con Claude Code en
+/// espera y la ventana al frente, dos pasadas por segundo sin fin, todas sin nada que
+/// presentar (medido con `COLIBRI_FOCUSED`: 2 «sin cambios»/s y 0,21 % de CPU).
+fn cursor_blink(
+    blink: bool,
+    focused: bool,
+    drawn: bool,
+    since_input: std::time::Duration,
+) -> (bool, Option<std::time::Duration>) {
+    if !blink || !focused || !drawn || since_input >= BLINK_STOP {
+        return (true, None);
+    }
+    let ms = since_input.as_millis() as u64;
+    (
+        (ms / 500).is_multiple_of(2),
+        Some(std::time::Duration::from_millis(500 - ms % 500)),
+    )
+}
+
+/// Si el parpadeo vuelve a empezar en esta pasada: la ventana acaba de recibir el foco o
+/// enseña otra pestaña (`(id de la pestaña, foco)` del cuadro anterior y del de ahora). Así,
+/// como en kitty, el cursor parpadea `BLINK_STOP` al volver a la ventana o a la pestaña, para
+/// encontrarlo, y no solo al teclear.
+pub fn cursor_woke(prev: Option<(u64, bool)>, now: (u64, bool)) -> bool {
+    now.1 && prev != Some(now)
+}
+
 fn show_grid(
     ui: &mut egui::Ui,
     s: &mut Session,
@@ -366,13 +406,12 @@ fn show_grid(
     };
     // En el prompt con cajas el cursor va del color de acento, como el resto del prompt.
     let cursor_color = if prompt_bar { pal.accent } else { pal.cursor };
-    // Parpadeo: fijo mientras se escribe y medio segundo después; luego alterna cada 500 ms.
-    let blink_on = !m.blink || !focused || {
-        let ms = s.since_input().as_millis() as u64;
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(500 - ms % 500));
-        (ms / 500) % 2 == 0
-    };
+    // Parpadeo (`cursor_blink`): solo pide cuadros si el cursor se pinta aquí.
+    let drawn = shape != CursorShape::Hidden && crow >= 0 && (crow as usize) < lines;
+    let (blink_on, blink_next) = cursor_blink(m.blink, focused, drawn, s.since_input());
+    if let Some(wait) = blink_next {
+        ui.ctx().request_repaint_after(wait);
+    }
     // Tras la sugerencia gris de zsh-autosuggestions, una cajita «→» dice con qué tecla se
     // acepta (como en Warp): a 10 px de su última letra, del alto del cursor.
     if focused
@@ -973,6 +1012,27 @@ fn grid_point(pos: Pos2, origin: Pos2, m: &Metrics, s: &Session, offset: usize) 
     )
 }
 
+/// Si lo de esta pasada tiene que verse fluido (modo fluido del pintor, `shell::animating`):
+/// escribir con el teclado en la terminal (`keyboard`), desplazar con la rueda o el trackpad
+/// sobre la rejilla (`scrolling`) o arrastrar una selección (`selecting`). Con dos drawables,
+/// un cuadro que llega antes del refresco siguiente al anterior espera a ese refresco: el
+/// redibujo del shell justo después del eco de una tecla, o cada paso al desplazar, que así
+/// no pasaba de 20–30 cuadros/s en una pantalla de 60 Hz.
+fn wants_smooth(events: &[egui::Event], keyboard: bool, scrolling: bool, selecting: bool) -> bool {
+    scrolling
+        || selecting
+        || keyboard
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
+}
+
 fn handle_input(
     ui: &mut egui::Ui,
     s: &mut Session,
@@ -1007,6 +1067,11 @@ fn handle_input(
     let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
     if later_key || !focused {
         s.preedit.clear();
+    }
+
+    let scrolling = scroll_y != 0.0 && ui.rect_contains_pointer(rect);
+    if wants_smooth(&events, keyboard, scrolling, false) {
+        crate::shell::animating(&ctx);
     }
 
     for ev in events {
@@ -1180,6 +1245,9 @@ fn handle_input(
     }
     s.mouse_cell = None;
     s.mouse_down = None;
+    if wants_smooth(&[], false, false, resp.dragged()) {
+        crate::shell::animating(&ctx);
+    }
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     if resp.drag_stopped() {
         adopt_selection(s, app_cursor);
@@ -2122,6 +2190,96 @@ mod tests {
         );
     }
     use std::path::Path;
+
+    /// Escribir en la terminal, desplazar sobre la rejilla y arrastrar una selección van en
+    /// modo fluido; mover el ratón o escribir en otra parte (el buscador del panel), no.
+    #[test]
+    fn escribir_desplazar_y_seleccionar_van_en_modo_fluido() {
+        use super::wants_smooth;
+        let key = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let released = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let text = egui::Event::Text("a".into());
+        let moved = egui::Event::PointerMoved(egui::pos2(1.0, 1.0));
+        assert!(wants_smooth(std::slice::from_ref(&key), true, false, false));
+        assert!(wants_smooth(&[text], true, false, false));
+        assert!(!wants_smooth(
+            std::slice::from_ref(&key),
+            false,
+            false,
+            false
+        ));
+        assert!(!wants_smooth(&[released], true, false, false));
+        assert!(!wants_smooth(&[moved], true, false, false));
+        assert!(wants_smooth(&[], false, true, false));
+        assert!(wants_smooth(&[], false, false, true));
+    }
+
+    /// El parpadeo solo pide cuadros cuando cambia algo que se ve.
+    #[test]
+    fn parpadeo_sin_cuadros_si_el_cursor_no_se_pinta() {
+        use super::cursor_blink;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        // Cursor a la vista y ventana al frente: fijo al escribir, luego alterna cada 500 ms
+        // y pide el cuadro del siguiente cambio.
+        assert_eq!(
+            cursor_blink(true, true, true, ms(200)),
+            (true, Some(ms(300)))
+        );
+        assert_eq!(
+            cursor_blink(true, true, true, ms(700)),
+            (false, Some(ms(300)))
+        );
+        // Oculto por el programa (Claude Code pinta el suyo) o fuera de la pantalla:
+        // parpadear no cambia ningún píxel, así que no se pide nada.
+        assert_eq!(cursor_blink(true, true, false, ms(700)), (true, None));
+        // Sin el foco o sin parpadeo: fijo y sin cuadros.
+        assert_eq!(cursor_blink(true, false, true, ms(700)), (true, None));
+        assert_eq!(cursor_blink(false, true, true, ms(700)), (true, None));
+    }
+
+    /// Tras un rato sin teclear el cursor se queda encendido y no pide más cuadros.
+    #[test]
+    fn el_parpadeo_se_para_tras_un_rato_sin_teclear() {
+        use super::{BLINK_STOP, cursor_blink};
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        // Justo antes: apagado, y pide el cuadro que lo vuelve a encender.
+        assert_eq!(
+            cursor_blink(true, true, true, BLINK_STOP - ms(300)),
+            (false, Some(ms(300)))
+        );
+        // Desde el plazo: encendido y quieto.
+        assert_eq!(cursor_blink(true, true, true, BLINK_STOP), (true, None));
+        assert_eq!(
+            cursor_blink(true, true, true, BLINK_STOP + ms(60_000)),
+            (true, None)
+        );
+    }
+
+    /// El parpadeo vuelve a empezar cuando la ventana recibe el foco o enseña otra pestaña
+    /// (como kitty), no en cada cuadro.
+    #[test]
+    fn el_parpadeo_vuelve_al_recibir_el_foco_o_cambiar_de_pestana() {
+        use super::cursor_woke;
+        assert!(cursor_woke(None, (1, true)));
+        assert!(cursor_woke(Some((1, false)), (1, true)));
+        assert!(cursor_woke(Some((1, true)), (2, true)));
+        assert!(!cursor_woke(Some((1, true)), (1, true)));
+        assert!(!cursor_woke(Some((1, true)), (1, false)));
+    }
 
     /// La rejilla con caché sale igual que rehecha entera y rehace solo las filas que
     /// cambian (`Term::damage`), o todas si cambia algo que no está en las celdas.
