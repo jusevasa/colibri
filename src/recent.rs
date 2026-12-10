@@ -6,14 +6,20 @@
 // Temporal: el escáner y el cuadro (tareas siguientes) aún no lo usan; quitar entonces.
 #![allow(dead_code)]
 
-use crate::{agents, proc};
+use crate::switch::Switch;
+use crate::{agents, claude, proc};
 use serde_json::Value;
-use std::io::BufRead;
-use std::path::PathBuf;
-use std::time::SystemTime;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 /// Tope de lectura al buscar carpeta y primer mensaje al principio del archivo.
 const HEAD_LIMIT: u64 = 1 << 20;
+/// Cuánto del final del archivo se lee al buscar el título.
+const TAIL_LEN: u64 = 64 * 1024;
 /// Largo máximo del primer mensaje, en caracteres.
 const FIRST_MAX: usize = 200;
 
@@ -195,6 +201,129 @@ pub fn sorted(v: &mut [Past]) {
     v.sort_by_key(|p| std::cmp::Reverse(p.modified));
 }
 
+/// Carpeta de proyectos de Claude Code: `COLIBRI_CLAUDE_PROJECTS` o `~/.claude/projects`.
+pub fn projects_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("COLIBRI_CLAUDE_PROJECTS").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    Some(dirs::home_dir()?.join(".claude/projects"))
+}
+
+/// Lo ya leído de cada archivo: su mtime y tamaño al leerlo, y la sesión (`None` si no
+/// tiene ni título ni primer mensaje).
+#[derive(Default)]
+pub struct Cache(HashMap<PathBuf, (SystemTime, u64, Option<Past>)>);
+
+/// Lee un `.jsonl`: carpeta y primer mensaje al principio, título al final.
+fn read_one(path: &Path, id: String, modified: SystemTime, len: u64) -> Option<Past> {
+    let mut file = File::open(path).ok()?;
+    let h = head(BufReader::new(&file));
+    let start = len.saturating_sub(TAIL_LEN);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL_LEN).read_to_end(&mut tail).ok()?;
+    let title = tail_title(&tail, start == 0);
+    if title.is_none() && h.first.is_none() {
+        return None;
+    }
+    Some(Past {
+        id,
+        dir: h.cwd.unwrap_or_default(),
+        branch: h.branch,
+        title,
+        first: h.first,
+        modified,
+    })
+}
+
+/// Recorre `<dir>/*/*.jsonl` (solo ese nivel). Relee solo los archivos cuyo mtime o tamaño
+/// cambió; olvida del caché los que ya no están. Devuelve las sesiones, la más reciente primero.
+pub fn scan(dir: &Path, cache: &mut Cache) -> Vec<Past> {
+    let mut seen = Vec::new();
+    let projects = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for project in projects {
+        if !project.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let files = std::fs::read_dir(project.path())
+            .into_iter()
+            .flatten()
+            .flatten();
+        for f in files {
+            let path = f.path();
+            if path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| claude::safe_id(s))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Ok(meta) = f.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let (Ok(modified), len) = (meta.modified(), meta.len()) else {
+                continue;
+            };
+            let fresh = cache
+                .0
+                .get(&path)
+                .is_some_and(|(m, l, _)| *m == modified && *l == len);
+            if !fresh {
+                let past = read_one(&path, id, modified, len);
+                cache.0.insert(path.clone(), (modified, len, past));
+            }
+            seen.push(path);
+        }
+    }
+    let seen: std::collections::HashSet<_> = seen.into_iter().collect();
+    cache.0.retain(|p, _| seen.contains(p));
+    let mut out: Vec<Past> = cache.0.values().filter_map(|(_, _, p)| p.clone()).collect();
+    sorted(&mut out);
+    out
+}
+
+/// Hilo que recorre las sesiones pasadas solo mientras el cuadro está abierto.
+pub struct Scanner {
+    /// `None`: aún no leyó nada.
+    pub data: Arc<Mutex<Option<Vec<Past>>>>,
+    /// Encendido mientras el cuadro se ve; apagado, el hilo ni lee ni despierta.
+    pub switch: Arc<Switch>,
+}
+
+impl Scanner {
+    pub fn start() -> Self {
+        let data = Arc::new(Mutex::new(None));
+        let switch = Arc::new(Switch::default());
+        let (d, sw) = (data.clone(), switch.clone());
+        std::thread::Builder::new()
+            .name("colibri-recent".into())
+            .spawn(move || {
+                let mut cache = Cache::default();
+                loop {
+                    if sw.is_on()
+                        && let Some(dir) = projects_dir()
+                    {
+                        let list = scan(&dir, &mut cache);
+                        let mut guard = d.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.as_ref() != Some(&list) {
+                            *guard = Some(list);
+                            drop(guard);
+                            crate::shell::wake_all();
+                        }
+                    }
+                    sw.wait(Duration::from_secs(3600));
+                }
+            })
+            .ok();
+        Self { data, switch }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +434,101 @@ mod tests {
             day(now - Duration::from_secs(8 * 86400), now, off),
             Day::Older
         );
+    }
+
+    use std::fs;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Carpeta temporal única, borrada al soltarla.
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new() -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let d = std::env::temp_dir().join(format!(
+                "colibri-recent-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::SeqCst)
+            ));
+            fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+        fn put(&self, rel: &str, text: &str) -> PathBuf {
+            let f = self.0.join(rel);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, text).unwrap();
+            f
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    const VALIDA: &str = concat!(
+        r#"{"type":"user","cwd":"/a/b","gitBranch":"main","message":{"content":"hola"}}"#,
+        "\n"
+    );
+
+    #[test]
+    fn lee_solo_el_primer_nivel() {
+        let t = Tmp::new();
+        t.put("p1/aaaa-1111.jsonl", VALIDA);
+        t.put("p1/aaaa-1111/subagents/x.jsonl", VALIDA);
+        t.put("p1/mal;id.jsonl", VALIDA);
+        t.put("p2/vacia.jsonl", "{\"type\":\"assistant\"}\n");
+        let v = scan(&t.0, &mut Cache::default());
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].id, "aaaa-1111");
+        assert_eq!(v[0].dir, PathBuf::from("/a/b"));
+    }
+
+    #[test]
+    fn usa_el_cache() {
+        let t = Tmp::new();
+        let f = t.put("p/s1.jsonl", VALIDA);
+        let mut c = Cache::default();
+        let a = scan(&t.0, &mut c);
+        assert_eq!(scan(&t.0, &mut c), a);
+        assert_eq!(a[0].title, None);
+        let mut h = fs::OpenOptions::new().append(true).open(&f).unwrap();
+        writeln!(h, r#"{{"type":"custom-title","customTitle":"Nuevo"}}"#).unwrap();
+        drop(h);
+        let b = scan(&t.0, &mut c);
+        assert_eq!(b[0].title.as_deref(), Some("Nuevo"));
+    }
+
+    #[test]
+    fn quita_las_que_ya_no_estan() {
+        let t = Tmp::new();
+        let f = t.put("p/s1.jsonl", VALIDA);
+        t.put("p/vacia.jsonl", "{}\n");
+        let mut c = Cache::default();
+        assert_eq!(scan(&t.0, &mut c).len(), 1);
+        assert_eq!(c.0.len(), 2);
+        fs::remove_file(&f).unwrap();
+        fs::remove_file(t.0.join("p/vacia.jsonl")).unwrap();
+        assert!(scan(&t.0, &mut c).is_empty());
+        assert!(c.0.is_empty());
+    }
+
+    #[test]
+    fn carpeta_inexistente_da_lista_vacia() {
+        assert_eq!(scan(Path::new("/no/existe"), &mut Cache::default()), vec![]);
+    }
+
+    #[test]
+    fn archivo_grande_lee_el_final() {
+        let t = Tmp::new();
+        let mut s = String::from(VALIDA);
+        let linea = "{\"type\":\"assistant\"}\n";
+        s.push_str(&linea.repeat(2 * 1024 * 1024 / linea.len()));
+        s.push_str("{\"type\":\"ai-title\",\"aiTitle\":\"Final\"}\n");
+        t.put("p/grande.jsonl", &s);
+        let v = scan(&t.0, &mut Cache::default());
+        assert_eq!(v[0].title.as_deref(), Some("Final"));
+        assert_eq!(v[0].first.as_deref(), Some("hola"));
     }
 
     /// Instante UTC de una fecha de diciembre de 2026 (h puede pasar de 23).
