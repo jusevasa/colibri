@@ -78,7 +78,8 @@ fn ago_es(secs: u64) -> String {
     match secs {
         0..=59 => "un momento".into(),
         60..=3599 => format!("{} min", secs / 60),
-        _ => format!("{} h", secs / 3600),
+        3600..=86_399 => format!("{} h", secs / 3600),
+        _ => format!("{} d", secs / 86_400),
     }
 }
 
@@ -86,7 +87,8 @@ fn ago_en(secs: u64) -> String {
     match secs {
         0..=59 => "a moment".into(),
         60..=3599 => format!("{} min", secs / 60),
-        _ => format!("{} h", secs / 3600),
+        3600..=86_399 => format!("{} h", secs / 3600),
+        _ => format!("{} d", secs / 86_400),
     }
 }
 
@@ -282,8 +284,8 @@ mod tests {
         let cases = [30, 5 * 60, 2 * 3600, 3 * 86_400];
         let es: Vec<String> = cases.iter().map(|s| (ES.ago)(*s)).collect();
         let en: Vec<String> = cases.iter().map(|s| (EN.ago)(*s)).collect();
-        assert_eq!(es, ["un momento", "5 min", "2 h", "72 h"]);
-        assert_eq!(en, ["a moment", "5 min", "2 h", "72 h"]);
+        assert_eq!(es, ["un momento", "5 min", "2 h", "3 d"]);
+        assert_eq!(en, ["a moment", "5 min", "2 h", "3 d"]);
         let es: Vec<String> = cases.iter().map(|s| (ES.finished_ago)(*s)).collect();
         let en: Vec<String> = cases.iter().map(|s| (EN.finished_ago)(*s)).collect();
         assert_eq!(
@@ -292,7 +294,7 @@ mod tests {
                 "Terminó hace un momento",
                 "Terminó hace 5 min",
                 "Terminó hace 2 h",
-                "Terminó hace 72 h"
+                "Terminó hace 3 d"
             ]
         );
         assert_eq!(
@@ -301,9 +303,16 @@ mod tests {
                 "Finished a moment ago",
                 "Finished 5 min ago",
                 "Finished 2 h ago",
-                "Finished 72 h ago"
+                "Finished 3 d ago"
             ]
         );
+    }
+
+    #[test]
+    fn ago_con_dias() {
+        assert_eq!(ago_es(3 * 86_400), "3 d");
+        assert_eq!(ago_en(3 * 86_400), "3 d");
+        assert_eq!(ago_es(5 * 3600), "5 h");
     }
 
     #[test]

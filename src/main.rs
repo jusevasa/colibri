@@ -24,6 +24,7 @@ mod overlay;
 mod ports;
 mod proc;
 mod procs;
+mod recent;
 mod session;
 mod shell;
 mod state;
