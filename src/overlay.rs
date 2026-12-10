@@ -337,6 +337,9 @@ fn modal(
             0.0,
             Color32::from_black_alpha((110.0 * shown) as u8),
         );
+    // El fondo oscurecido no es un `Area`: sin avisar, los puntos de las insignias que anima
+    // Core Animation quedarían encima, sin oscurecer.
+    crate::ring::cover(ctx, screen);
     out.response.rect
 }
 

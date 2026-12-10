@@ -153,6 +153,19 @@ pub fn animating(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(animating_id(), true));
 }
 
+/// Tras el modo fluido, cuánto se espera para soltar el tercer drawable (`Painter::trim`).
+/// Al escribir el modo fluido va y viene con cada pausa (`SMOOTH_HOLD`), y soltarlo en cuanto
+/// acababa hacía crear otro a tamaño de ventana con la tecla siguiente (comprobado con
+/// `key`: el cuadro de la tecla y el del eco en el mismo refresco ya lo crean). Con la
+/// ventana quieta lo suelta antes la reserva (`RESERVE_IDLE`, todos los libres).
+const TRIM_AFTER: Duration = Duration::from_secs(3);
+
+/// Si toca soltar el tercer drawable: fuera del modo fluido y `TRIM_AFTER` después de acabar.
+fn trim_due(smooth_until: Option<Instant>, smooth_ended: Option<Instant>, now: Instant) -> bool {
+    smooth_until.is_none()
+        && smooth_ended.is_some_and(|at| now.saturating_duration_since(at) >= TRIM_AFTER)
+}
+
 /// Cuándo toca soltar el drawable de reserva: `RESERVE_IDLE` después del último cuadro
 /// presentado, una vez por tanda (`released`) y nunca antes del primer cuadro.
 fn reserve_due(presented_at: Option<Instant>, released: bool) -> Option<Instant> {
@@ -233,7 +246,16 @@ pub fn run(
     // quien observe `NSApplicationWillFinishLaunching` antes de llamar aquí llega a tiempo.
     // Los valores por defecto de winit (menú estándar, política de activación normal y
     // activarse al arrancar) son los mismos que usaba eframe.
-    let event_loop = EventLoop::<UserEvent>::with_user_event()
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    // winit se activa al arrancar pasando por encima de la app que esté al frente. Con el
+    // guion de depuración eso le quitaba el foco a quien estuviera escribiendo en otra app
+    // (comprobado con `lsappinfo front` en macOS 27.2: la ventana de prueba pasaba al frente):
+    // así solo se activa si ninguna otra app lo está.
+    if std::env::var_os("COLIBRI_SCRIPT").is_some() {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = builder
         .build()
         .map_err(|e| format!("no se pudo crear el bucle de eventos: {e}"))?;
     let _ = PROXY.set(Mutex::new(event_loop.create_proxy()));
@@ -312,6 +334,11 @@ struct Running {
     reserve_released: bool,
     /// Hasta cuándo sigue el modo fluido del pintor (`animating`).
     smooth_until: Option<Instant>,
+    /// Cuándo acabó el último modo fluido (`trim_due`).
+    smooth_ended: Option<Instant>,
+    /// Los puntos de «trabajando» que anima Core Animation (`ring.rs`), encima de la capa de
+    /// Metal. Antes que `window`: al soltarse quita su capa de la vista.
+    rings: Option<crate::ring::Overlay>,
 
     window: Window,
 }
@@ -384,6 +411,7 @@ impl<F: FnOnce() -> Box<dyn App>> Runner<F> {
             })
         };
         let painter = Painter::new(&window, wake)?;
+        let rings = crate::ring::Overlay::new(painter.view());
 
         let mut info = ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, &ctx, &window, true);
@@ -464,6 +492,8 @@ impl<F: FnOnce() -> Box<dyn App>> Runner<F> {
                 presented_at: None,
                 reserve_released: false,
                 smooth_until: None,
+                smooth_ended: None,
+                rings,
                 window,
             },
         );
@@ -513,12 +543,12 @@ impl<F> Runner<F> {
 
         let now = Instant::now();
         for run in self.windows.values_mut() {
-            // Acabó el modo fluido: fuera el tercer drawable, aunque la ventana se quede
-            // quieta. Si sigue habiendo cuadros, lo intenta también cada pasada.
+            // Acabó el modo fluido: vuelve a dos drawables. El tercero se suelta `TRIM_AFTER`
+            // después en una pasada (`trim_due`) o, con la ventana quieta, con la reserva.
             if run.smooth_until.is_some_and(|at| at <= now) {
                 run.smooth_until = None;
+                run.smooth_ended = Some(now);
                 run.painter.set_smooth(false);
-                run.painter.trim();
             }
             // A la vista pero quieta: fuera el drawable de reserva. Se apunta aunque el pintor
             // no lo suelte (un cuadro en vuelo), para no despertar en bucle.
@@ -687,12 +717,15 @@ impl Running {
             self.shrink_if_hidden_long();
         }
 
-        // Modo fluido (`animating`): tres drawables mientras dure; al acabar, fuera el que sobre.
-        if self.smooth_until.is_some_and(|at| at <= Instant::now()) {
+        // Modo fluido (`animating`): tres drawables mientras dure; el que sobre se suelta
+        // `TRIM_AFTER` después de acabar (`trim_due`), por si vuelve con la tecla siguiente.
+        let now = Instant::now();
+        if self.smooth_until.is_some_and(|at| at <= now) {
             self.smooth_until = None;
+            self.smooth_ended = Some(now);
         }
         self.painter.set_smooth(self.smooth_until.is_some());
-        if self.smooth_until.is_none() {
+        if trim_due(self.smooth_until, self.smooth_ended, now) {
             self.painter.trim();
         }
 
@@ -741,6 +774,15 @@ impl Running {
             return;
         }
 
+        if let Some(rings) = &self.rings {
+            // Una captura sale de la textura de Metal, donde no están los anillos de la capa:
+            // en esa pasada los pinta egui.
+            let capturing = self
+                .actions
+                .iter()
+                .any(|a| matches!(a, ActionRequested::Screenshot(_)));
+            rings.before(&self.ctx, capturing);
+        }
         let egui::FullOutput {
             platform_output,
             mut textures_delta,
@@ -755,6 +797,13 @@ impl Running {
             app.ui(win, ui);
             debug::timing::add(&debug::timing::UI, t.elapsed());
         });
+        // Si un anillo de la capa ya no puede seguir en ella (algo lo tapa), en la pasada
+        // siguiente lo pinta egui.
+        if let Some(rings) = &mut self.rings
+            && rings.after(&self.ctx, self.window.scale_factor())
+        {
+            self.ctx.request_repaint_after(Duration::ZERO);
+        }
         if self.ctx.data_mut(|d| d.remove_temp::<bool>(animating_id())) == Some(true) {
             let until = Instant::now() + SMOOTH_HOLD;
             self.smooth_until = Some(until);
@@ -1015,8 +1064,8 @@ impl<F: FnOnce() -> Box<dyn App>> ApplicationHandler<UserEvent> for Runner<F> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kept, RESERVE_IDLE, reserve_due};
-    use std::time::Instant;
+    use super::{Kept, RESERVE_IDLE, SMOOTH_HOLD, TRIM_AFTER, reserve_due, trim_due};
+    use std::time::{Duration, Instant};
 
     /// Con un agente trabajando hay pasadas de solo `logic()` entre las de interfaz (sin
     /// drawable libre, refresco de 250 ms). Su salida no puede devolver la flecha ni apagar la
@@ -1075,5 +1124,21 @@ mod tests {
             None,
             "ya se soltó en esta tanda"
         );
+    }
+
+    /// El tercer drawable se suelta un rato después de acabar el modo fluido, no en cuanto
+    /// acaba: al escribir, cada pausa de medio segundo hacía crear uno nuevo a tamaño de
+    /// ventana con la tecla siguiente.
+    #[test]
+    fn el_tercer_drawable_se_suelta_un_rato_despues_del_modo_fluido() {
+        let t = Instant::now();
+        assert!(!trim_due(
+            Some(t + SMOOTH_HOLD),
+            Some(t),
+            t + TRIM_AFTER * 2
+        ));
+        assert!(!trim_due(None, None, t));
+        assert!(!trim_due(None, Some(t), t + Duration::from_secs(1)));
+        assert!(trim_due(None, Some(t), t + TRIM_AFTER));
     }
 }
