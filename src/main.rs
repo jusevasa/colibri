@@ -1392,33 +1392,39 @@ impl App {
             &live,
             std::time::SystemTime::now(),
             recent::utc_offset(),
-            |d| d.is_dir(),
         ));
     }
 
     /// Enter o clic en una fila del cuadro de sesiones: vuelve a mirar su estado (pudo
-    /// cambiar desde que se abrió el cuadro) y hace lo que toque. Devuelve si hizo algo.
+    /// cambiar desde que se abrió el cuadro) y hace lo que toque. Si la carpeta existe lo dice
+    /// el último recorrido del hilo (`Past::dir_exists`): aquí no se mira el disco. Devuelve
+    /// true solo si enfocó una pestaña o dejó la orden en una nueva; false si no había nada
+    /// que hacer o la pestaña no se pudo abrir (el cuadro vuelve con su filtro y selección).
     fn resume_past(&mut self, ctx: &egui::Context, past: &recent::Past) -> bool {
         let tabs = self.claude_tabs();
         let fg = self.tab_fgs();
         let live = claude::running();
-        let exists = past.dir.is_dir();
-        let st = recent::state(past, &tabs, &fg, &live, exists);
-        match recent::action(past, &st, &live, exists) {
-            recent::Action::Focus(id) => self.focus_session(id),
+        let st = recent::state(past, &tabs, &fg, &live, past.dir_exists);
+        match recent::action(past, &st, &live, past.dir_exists) {
+            recent::Action::Focus(id) => {
+                self.focus_session(id);
+                true
+            }
             recent::Action::Open { dir, command } => {
                 // Si la pestaña no se pudo abrir, la activa es otra: nada de escribir ahí.
-                if self.new_tab(ctx, dir)
-                    && let Some(s) = self.w.sessions.get_mut(self.w.active)
-                {
-                    s.run_when_ready(command);
-                    // Hasta que se vea su sesión, otro ⌘O la da por abierta aquí.
-                    s.resuming = Some(past.id.clone());
+                if !self.new_tab(ctx, dir) {
+                    return false;
                 }
+                let Some(s) = self.w.sessions.get_mut(self.w.active) else {
+                    return false;
+                };
+                s.run_when_ready(command);
+                // Hasta que se vea su sesión, otro ⌘O la da por abierta aquí.
+                s.resuming = Some(past.id.clone());
+                true
             }
-            recent::Action::Nothing => return false,
+            recent::Action::Nothing => false,
         }
-        true
     }
 
     /// Trae al frente la ventana de esa pestaña y la elige (clic en una notificación).

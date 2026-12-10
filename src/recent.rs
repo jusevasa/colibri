@@ -140,6 +140,11 @@ pub struct Past {
     pub title: Option<String>,
     pub first: Option<String>,
     pub modified: SystemTime,
+    /// Si su carpeta seguía ahí en el último recorrido. La mira el hilo de `Scanner` en
+    /// cada `scan` (no se guarda entre recorridos), no la interfaz: una carpeta en una
+    /// unidad de red que no responde (o un enlace hacia ella) la dejaría parada. Si no se
+    /// puede mirar, cuenta como que no existe.
+    pub dir_exists: bool,
 }
 
 impl Past {
@@ -239,11 +244,14 @@ fn read_one(path: &Path, id: String, modified: SystemTime, len: u64) -> Option<P
         title,
         first: h.first,
         modified,
+        dir_exists: false,
     })
 }
 
 /// Recorre `<dir>/*/*.jsonl` (solo ese nivel). Relee solo los archivos cuyo mtime o tamaño
-/// cambió; olvida del caché los que ya no están. Devuelve las sesiones, la más reciente primero.
+/// cambió; olvida del caché los que ya no están. Devuelve las sesiones, la más reciente primero,
+/// con `dir_exists` mirado de nuevo en cada llamada (una vez por carpeta distinta). Corre en el
+/// hilo de `Scanner`, nunca en el de la interfaz.
 pub fn scan(dir: &Path, cache: &mut Cache) -> Vec<Past> {
     let mut seen = Vec::new();
     let projects = std::fs::read_dir(dir).into_iter().flatten().flatten();
@@ -289,6 +297,12 @@ pub fn scan(dir: &Path, cache: &mut Cache) -> Vec<Past> {
     let seen: std::collections::HashSet<_> = seen.into_iter().collect();
     cache.0.retain(|p, _| seen.contains(p));
     let mut out: Vec<Past> = cache.0.values().filter_map(|(_, _, p)| p.clone()).collect();
+    let mut exists: HashMap<PathBuf, bool> = HashMap::new();
+    for p in &mut out {
+        p.dir_exists = *exists
+            .entry(p.dir.clone())
+            .or_insert_with(|| p.dir.is_dir());
+    }
     sorted(&mut out);
     out
 }
@@ -399,8 +413,8 @@ pub struct Row {
     pub folder: String,
 }
 
-/// Filas para `list`. `exists` dice si una carpeta sigue ahí (en la app, `Path::is_dir`);
-/// `fg`, como en `state`.
+/// Filas para `list`. Si la carpeta sigue ahí lo dice `Past::dir_exists`, del último
+/// recorrido: aquí no se mira el disco. `fg`, como en `state`.
 pub fn rows(
     list: &[Past],
     tabs: &[OpenTab],
@@ -408,14 +422,13 @@ pub fn rows(
     live: &[claude::Running],
     now: SystemTime,
     utc_offset_secs: i64,
-    exists: impl Fn(&Path) -> bool,
 ) -> Vec<Row> {
     let dirs: Vec<&Path> = list.iter().map(|p| p.dir.as_path()).collect();
     list.iter()
         .zip(folder_labels(&dirs))
         .map(|(p, folder)| Row {
             past: p.clone(),
-            state: state(p, tabs, fg, live, exists(&p.dir)),
+            state: state(p, tabs, fg, live, p.dir_exists),
             day: day(p.modified, now, utc_offset_secs),
             hay: haystack(p),
             folder,
@@ -572,12 +585,13 @@ mod tests {
             title: title.map(Into::into),
             first: None,
             modified: SystemTime::UNIX_EPOCH,
+            dir_exists: true,
         }
     }
 
     /// Filas de `list` sin pestañas ni procesos, todas con su carpeta.
     fn filas(list: &[Past]) -> Vec<Row> {
-        rows(list, &[], &[], &[], SystemTime::UNIX_EPOCH, 0, |_| true)
+        rows(list, &[], &[], &[], SystemTime::UNIX_EPOCH, 0)
     }
 
     #[test]
@@ -730,6 +744,37 @@ mod tests {
         fs::remove_file(t.0.join("p/vacia.jsonl")).unwrap();
         assert!(scan(&t.0, &mut c).is_empty());
         assert!(c.0.is_empty());
+    }
+
+    #[test]
+    fn mira_si_la_carpeta_existe_en_cada_recorrido() {
+        let t = Tmp::new();
+        let carpeta = t.0.join("proyecto");
+        fs::create_dir_all(&carpeta).unwrap();
+        let linea = |cwd: &Path| {
+            format!(
+                "{{\"type\":\"user\",\"cwd\":{},\"message\":{{\"content\":\"hola\"}}}}\n",
+                serde_json::to_string(cwd.to_str().unwrap()).unwrap()
+            )
+        };
+        t.put("p/s1.jsonl", &linea(&carpeta));
+        t.put("p/s2.jsonl", &linea(&t.0.join("no-existe")));
+        let mut c = Cache::default();
+        let ver = |v: Vec<Past>| -> Vec<(String, bool)> {
+            let mut v: Vec<_> = v.into_iter().map(|p| (p.id, p.dir_exists)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            ver(scan(&t.0, &mut c)),
+            [("s1".into(), true), ("s2".into(), false)]
+        );
+        // Sin tocar los .jsonl (sale del caché), la carpeta se vuelve a mirar.
+        fs::remove_dir(&carpeta).unwrap();
+        assert_eq!(
+            ver(scan(&t.0, &mut c)),
+            [("s1".into(), false), ("s2".into(), false)]
+        );
     }
 
     #[test]
@@ -898,6 +943,7 @@ mod tests {
         hoy.modified = utc(2026, 12, 10, 9, 0);
         let mut ayer = con_id("s2", "/borrada");
         ayer.modified = utc(2026, 12, 9, 9, 0);
+        ayer.dir_exists = false;
         let tabs = [OpenTab {
             id: 7,
             session: "s3".into(),
@@ -905,9 +951,8 @@ mod tests {
         }];
         let mut viva = con_id("s3", "/borrada");
         viva.modified = utc(2026, 12, 1, 9, 0);
-        let v = rows(&[hoy, ayer, viva], &tabs, &[], &[], now, 0, |d| {
-            d == Path::new("/existe")
-        });
+        viva.dir_exists = false;
+        let v = rows(&[hoy, ayer, viva], &tabs, &[], &[], now, 0);
         let got: Vec<(&str, RowState, Day)> = v
             .iter()
             .map(|r| (r.past.id.as_str(), r.state.clone(), r.day))
