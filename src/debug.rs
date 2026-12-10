@@ -60,6 +60,9 @@ pub enum Step {
     /// no pinte a ese ritmo: lo que llega entre dos pasadas se suma en la siguiente. No
     /// bloquea: el paso siguiente empieza a la vez (detrás, un `wait` de al menos `ms`).
     Wheel(f32, u64),
+    /// Mueve el puntero de lado a lado por la terminal durante un rato, sin botones:
+    /// `mouse <puntos/s> <ms>`, a unos 120 Hz como el sistema. No bloquea, como `wheel`.
+    Mouse(f32, u64),
     /// Muestra u oculta el botón «Actualizar» sin que haya una compilación nueva.
     Update,
     /// Simula lo que encontraría «Buscar actualizaciones» sin conectarse:
@@ -131,6 +134,10 @@ impl Script {
                     "wheel" => {
                         let (rate, ms) = arg.split_once(' ')?;
                         Step::Wheel(rate.parse().ok()?, ms.parse().ok()?)
+                    }
+                    "mouse" => {
+                        let (rate, ms) = arg.split_once(' ')?;
+                        Step::Mouse(rate.parse().ok()?, ms.parse().ok()?)
                     }
                     "update" if arg == "none" => Step::UpdateAvailable(None, false),
                     "update" if arg.starts_with("available ") => {

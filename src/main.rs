@@ -361,6 +361,10 @@ pub struct Win {
     window_movable: Option<bool>,
     /// Zona de la terminal en el último cuadro (para que las listas usen todo su ancho).
     pub term_rect: Rect,
+    /// Dónde mover el puntero no cambia nada, según la última pasada (`view::Quiet`).
+    quiet: Option<view::Quiet>,
+    /// Última posición conocida del puntero (también la de los movimientos sin pasada).
+    pointer: Option<Pos2>,
     /// Pestaña que enseñaba la terminal en el último cuadro y si la ventana tenía el foco
     /// (`view::cursor_woke`: al cambiar, el cursor vuelve a parpadear).
     cursor_key: Option<(u64, bool)>,
@@ -429,6 +433,8 @@ impl Win {
             preview: None,
             window_movable: None,
             term_rect: Rect::NOTHING,
+            quiet: None,
+            pointer: None,
             cursor_key: None,
             frame: None,
             title: String::new(),
@@ -1844,6 +1850,29 @@ impl App {
                 self.script_pointer
                     .push(script_wheel_event(0.0, egui::TouchPhase::Start));
             }
+            Some(debug::Step::Mouse(rate, ms)) => {
+                // Desde otro hilo y por el camino de los de verdad (`shell::simulate_cursor`):
+                // metido en la entrada de una pasada, cada movimiento traería su pasada.
+                if let Some(win) = self.front {
+                    let r = self.w.term_rect.shrink(4.0);
+                    std::thread::spawn(move || {
+                        let start = Instant::now();
+                        let mut run = 0.0_f32;
+                        let mut last = start;
+                        while start.elapsed() < Duration::from_millis(ms) {
+                            std::thread::sleep(Duration::from_millis(8));
+                            let now = Instant::now();
+                            run += rate * now.duration_since(last).as_secs_f32();
+                            last = now;
+                            // Va y viene de lado a lado a media altura, sin salir de la rejilla.
+                            let width = r.width().max(1.0);
+                            let leg = run.rem_euclid(2.0 * width);
+                            let x = r.left() + if leg <= width { leg } else { 2.0 * width - leg };
+                            shell::simulate_cursor(win, egui::pos2(x, r.center().y));
+                        }
+                    });
+                }
+            }
             Some(debug::Step::Update) => self.force_update = !self.force_update,
             Some(debug::Step::UpdateAvailable(version, brew)) => {
                 self.updates.set_available(version);
@@ -2908,6 +2937,22 @@ impl App {
 }
 
 impl shell::App for App {
+    fn pointer_moved(&mut self, win: WindowId, pos: Pos2) -> bool {
+        let w = if self.cur == Some(win) {
+            &mut self.w
+        } else if let Some(w) = self.parked.get_mut(&win) {
+            w
+        } else {
+            return true;
+        };
+        let from = w.pointer.replace(pos);
+        let (q, s) = (w.quiet.as_ref(), w.sessions.get(w.active));
+        view::hover_matters(q, from, pos, |p| match (q, s) {
+            (Some(q), Some(s)) => view::link_under(s, q, p),
+            _ => true,
+        })
+    }
+
     // Fondo de ventana transparente: lo que se ve lo pinta cada panel con su opacidad.
     fn clear_color(&self) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
@@ -3422,6 +3467,7 @@ impl shell::App for App {
                 (cwd, info)
             });
         let mut chip_clicked = None;
+        let mut quiet = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(fade(pal.bg, opacity)))
             .show(ui, |ui| {
@@ -3437,7 +3483,7 @@ impl shell::App for App {
                             info.as_ref().and_then(|i| i.changes),
                         );
                     }
-                    view::show(ui, s, &pal, &metrics, focused, keyboard, chips.is_some());
+                    quiet = view::show(ui, s, &pal, &metrics, focused, keyboard, chips.is_some());
                     // Sugerencia en gris a partir del cursor, con qué tecla hace qué.
                     if let (Some(text), Some(cell)) = (s.suggested(), s.cursor_px) {
                         let p = ui.painter();
@@ -3467,6 +3513,9 @@ impl shell::App for App {
                             chip_clicked = Some(hit);
                         }
                     }
+                    if let Some(q) = &mut quiet {
+                        q.holes.extend(s.chips_px.iter().map(|(area, _)| *area));
+                    }
                 }
             });
 
@@ -3490,6 +3539,17 @@ impl shell::App for App {
                 .any(|s| s.busy && s.agent.is_some());
         let any_busy = elsewhere || sessions.iter().any(|s| s.busy);
         let focused = self.w.focused;
+        // Dónde mover el puntero no pide pasada (`pointer_moved`): la rejilla, sin las cajas del
+        // prompt ni lo que egui tenga abierto encima; con un cuadro abierto, en ningún sitio.
+        let open = !matches!(
+            self.w.overlay,
+            overlay::Overlay::None | overlay::Overlay::Complete { .. }
+        );
+        self.w.quiet = quiet.filter(|_| !open).map(|mut q| {
+            q.holes.extend(ring::areas_above(&ctx));
+            q
+        });
+        self.w.pointer = ctx.pointer_latest_pos();
         let egui_ring = ring::painted_by_egui(&ctx);
         if let Some(t) = tick_for(egui_ring, any_busy, ring::clock(), focused) {
             ctx.request_repaint_after(t);
