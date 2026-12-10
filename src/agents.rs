@@ -327,9 +327,10 @@ impl App {
         let (left, right) = (full.left() + pad, full.right() - pad);
         let mut y = strip.bottom() + 4.0;
 
-        // Nueva sesión y carpeta.
+        // Nueva sesión, retomar una de Claude (reloj) y carpeta.
         let folder = Rect::from_min_size(Pos2::new(right - 30.0, y), Vec2::new(30.0, 30.0));
-        let new = Rect::from_min_max(Pos2::new(left, y), Pos2::new(folder.left() - 6.0, y + 30.0));
+        let clock = folder.translate(Vec2::new(-34.0, 0.0));
+        let new = Rect::from_min_max(Pos2::new(left, y), Pos2::new(clock.left() - 6.0, y + 30.0));
         let resp = ui.interact(new, ui.scope_id().with("agents-new"), Sense::click());
         let tx = &crate::i18n::t().agents;
         let p = ui.painter();
@@ -361,6 +362,18 @@ impl App {
             pal.muted,
         );
         let new_clicked = resp.clicked();
+        let resp = ui.interact(clock, ui.scope_id().with("agents-clock"), Sense::click());
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(clock, CornerRadius::same(6), pal.border);
+        }
+        clock_icon(
+            p,
+            clock.center(),
+            if resp.hovered() { pal.fg } else { pal.muted },
+        );
+        let clock_clicked = resp.clicked();
+        resp.on_hover_text((tx.claude_sessions)(&self.keys.label(Cmd::ClaudeSessions)));
         let resp = ui.interact(folder, ui.scope_id().with("agents-folder"), Sense::click());
         let p = ui.painter();
         if resp.hovered() {
@@ -603,6 +616,9 @@ impl App {
         if new_clicked {
             self.new_tab(&ctx, cwd.clone());
         }
+        if clock_clicked {
+            self.run(&ctx, Cmd::ClaudeSessions);
+        }
         if folder_clicked {
             self.open_dir_picker(&ctx, folder.left_bottom() + Vec2::new(0.0, 4.0));
         }
@@ -821,6 +837,14 @@ fn elided_end(
             return g;
         }
     }
+}
+
+/// Reloj dibujado a mano: esfera y dos agujas.
+fn clock_icon(p: &egui::Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.3, color);
+    p.circle_stroke(c, 6.5, stroke);
+    p.line_segment([c, c + Vec2::new(0.0, -4.0)], stroke);
+    p.line_segment([c, c + Vec2::new(3.0, 1.5)], stroke);
 }
 
 /// Carpeta dibujada a mano.

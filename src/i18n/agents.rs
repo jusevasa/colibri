@@ -4,6 +4,8 @@ pub struct T {
     // Botones de arriba.
     pub new_session: &'static str,
     pub new_session_in_folder: &'static str,
+    /// Pista del botón del reloj, con su atajo: «Retomar sesión de Claude…  ⌘O».
+    pub claude_sessions: fn(&str) -> String,
     /// Pista de cada icono de abajo: «Nueva sesión con Claude Code».
     pub new_session_with: fn(&str) -> String,
     // Buscador y filtros (en una fila de píldoras con su contador al lado).
@@ -31,6 +33,14 @@ fn new_session_with_en(agent: &str) -> String {
     format!("New Session with {agent}")
 }
 
+fn claude_sessions_es(key: &str) -> String {
+    format!("Retomar sesión de Claude…  {key}")
+}
+
+fn claude_sessions_en(key: &str) -> String {
+    format!("Resume Claude Session…  {key}")
+}
+
 fn toggle_hint_es(shown: bool, key: &str) -> String {
     let verb = if shown { "Ocultar" } else { "Mostrar" };
     format!("{verb} panel de agentes  {key}")
@@ -44,6 +54,7 @@ fn toggle_hint_en(shown: bool, key: &str) -> String {
 pub const ES: T = T {
     new_session: "Nueva sesión",
     new_session_in_folder: "Nueva sesión en otra carpeta…",
+    claude_sessions: claude_sessions_es,
     new_session_with: new_session_with_es,
     search: "Buscar agentes",
     filter_all: "Todos",
@@ -60,6 +71,7 @@ pub const ES: T = T {
 pub const EN: T = T {
     new_session: "New Session",
     new_session_in_folder: "New Session in Another Folder…",
+    claude_sessions: claude_sessions_en,
     new_session_with: new_session_with_en,
     search: "Search agents",
     filter_all: "All",

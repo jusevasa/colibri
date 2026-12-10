@@ -1,7 +1,7 @@
 //! Guion de depuración: COLIBRI_SCRIPT=archivo ejecuta pasos y guarda capturas del propio render.
 //! Pasos (uno por línea): `type <texto>` (\n = Enter), `wait <ms>`, `tab`, `select <n>`,
 //! `move <de> <a>`, `agent next|prev`, `name <nombre>`, `shot <ruta.bmp>`, `procs`, `ports`, `hover`, `killport <puerto>`,
-//! `open palette|prefs|history|branches|dirs`, `key up|down|enter|esc|tab|paste`,
+//! `open palette|prefs|history|branches|dirs|sessions`, `key up|down|enter|esc|tab|paste`,
 //! `agents filter all|waiting|working`, `agents search <texto>`, `agents focus`, `agents folder`,
 //! `press <x> <y>`, `moveto <x> <y>`, `release <x> <y>`, `rclick <x> <y>`, `pref <id> <+1|-1>`, `cmd down|up`, `drop <ruta>`, `minimize`, `update`,
 //! `update available <versión> [brew]`, `update none`, `quit`.
@@ -26,8 +26,8 @@ pub enum Step {
     Hover,
     /// Detiene el proceso que escucha en ese puerto (mismo camino que el botón).
     KillPort(u16),
-    /// Abre la paleta (`open palette`), las preferencias (`open prefs`) o el historial
-    /// de comandos (`open history`).
+    /// Abre la paleta (`open palette`), las preferencias (`open prefs`), el historial
+    /// de comandos (`open history`) o el cuadro de sesiones de Claude (`open sessions`).
     Open(String),
     /// Cambia una preferencia: `pref <id> <+1|-1>`.
     Pref(String, i32),

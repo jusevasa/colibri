@@ -968,6 +968,10 @@ pub struct Session {
     /// La sesión de Claude Code de la pestaña (`~/.claude/sessions/<pid>.json`), la última
     /// que se vio: al restaurar se retoma esa y no «la más reciente de la carpeta».
     pub claude: Option<crate::claude::Running>,
+    /// Sesión pasada que esta pestaña se abrió para retomar (⌘O), hasta que `claude` toma
+    /// valor, el agente se va o la orden no llega a escribirse: mientras, el cuadro la da
+    /// por abierta aquí y no ofrece abrir otra copia.
+    pub resuming: Option<String>,
 
     /// Hay algo corriendo: un agente trabajando o un comando en primer plano.
     pub busy: bool,
@@ -1160,6 +1164,7 @@ impl Session {
             remote_titled: false,
             agent: None,
             claude: None,
+            resuming: None,
             busy: false,
             busy_since: now,
             state_since: now,
@@ -1932,7 +1937,10 @@ impl Session {
         );
         match step {
             PendingStep::Wait(d) => ctx.request_repaint_after(d),
-            PendingStep::Drop => self.pending = None,
+            PendingStep::Drop => {
+                self.pending = None;
+                self.resuming = None;
+            }
             PendingStep::Run => {
                 if let Some((cmd, _)) = self.pending.take() {
                     self.insert_command(&cmd);
@@ -2157,6 +2165,10 @@ impl Session {
                 if agent != self.agent {
                     self.state_since = now;
                 }
+                // Claude se fue sin que se viera su sesión: ya no está retomando nada.
+                if self.agent.is_some() && agent.is_none() {
+                    self.resuming = None;
+                }
                 self.agent = agent;
             }
             if let Some(dir) = proc::cwd(fg).or_else(|| proc::cwd(self.shell_pid)) {
@@ -2190,6 +2202,7 @@ impl Session {
                 && let Some(r) = crate::claude::of_pid(fg)
             {
                 self.claude = Some(r);
+                self.resuming = None;
             }
         }
 

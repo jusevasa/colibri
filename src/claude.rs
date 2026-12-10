@@ -40,7 +40,7 @@ fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Lo que sale de aquí acaba en una orden que Enter ejecuta: solo letras, cifras y «-».
-fn safe_id(s: &str) -> bool {
+pub(crate) fn safe_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 

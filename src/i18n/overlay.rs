@@ -29,6 +29,7 @@ pub struct T {
     pub open_config: &'static str,
     pub restart: &'static str,
     pub history: &'static str,
+    pub claude_sessions: &'static str,
     /// «Ir a: <pestaña>».
     pub go_to: fn(&str) -> String,
     // Paleta de comandos: buscador.
@@ -135,6 +136,29 @@ pub struct T {
     pub no_matches: &'static str,
     pub current_branch: &'static str,
     pub parent_folder: &'static str,
+
+    // Retomar sesiones de Claude Code (⌘O).
+    pub sessions_placeholder: &'static str,
+    pub sessions_loading: &'static str,
+    pub sessions_empty: &'static str,
+    pub sessions_none: &'static str,
+    /// «4 de 331»: las que pasan el filtro y el total.
+    pub sessions_count: fn(usize, usize) -> String,
+    // Grupos por fecha.
+    pub day_today: &'static str,
+    pub day_yesterday: &'static str,
+    pub day_week: &'static str,
+    pub day_older: &'static str,
+    // Estado de la fila, en vez de la rama.
+    pub in_tab: &'static str,
+    pub other_terminal: &'static str,
+    pub background: &'static str,
+    pub missing_dir: &'static str,
+    // Pie: lo que hace Enter con la elegida y las demás teclas.
+    pub foot_resume: &'static str,
+    pub foot_focus: &'static str,
+    pub foot_open: &'static str,
+    pub sessions_keys: &'static str,
 }
 
 fn go_to_es(tab: &str) -> String {
@@ -246,6 +270,7 @@ pub const ES: T = T {
     open_config: "Abrir config.toml en el editor",
     restart: "Reiniciar Colibrí con la última compilación",
     history: "Historial de comandos",
+    claude_sessions: "Retomar sesión de Claude…",
     go_to: go_to_es,
     palette_placeholder: "Escribe un comando o el nombre de una pestaña",
     no_results: "Sin resultados",
@@ -337,6 +362,24 @@ pub const ES: T = T {
     no_matches: "Nada coincide",
     current_branch: "actual",
     parent_folder: ".. (carpeta superior)",
+
+    sessions_placeholder: "Buscar por título, mensaje, carpeta o rama…",
+    sessions_loading: "Leyendo sesiones…",
+    sessions_empty: "No hay sesiones de Claude Code",
+    sessions_none: "Nada coincide",
+    sessions_count: of_es,
+    day_today: "Hoy",
+    day_yesterday: "Ayer",
+    day_week: "Últimos 7 días",
+    day_older: "Anteriores",
+    in_tab: "abierta en una pestaña",
+    other_terminal: "abierta en otra terminal",
+    background: "en segundo plano",
+    missing_dir: "la carpeta ya no existe",
+    foot_resume: "↵ retomar",
+    foot_focus: "↵ ir a la pestaña",
+    foot_open: "↵ abrir",
+    sessions_keys: "↑↓ moverse   esc cerrar",
 };
 
 pub const EN: T = T {
@@ -366,6 +409,7 @@ pub const EN: T = T {
     open_config: "Open config.toml in Editor",
     restart: "Restart Colibrí with Latest Build",
     history: "Command History",
+    claude_sessions: "Resume Claude Session…",
     go_to: go_to_en,
     palette_placeholder: "Type a command or a tab name",
     no_results: "No results",
@@ -457,6 +501,24 @@ pub const EN: T = T {
     no_matches: "No matches",
     current_branch: "current",
     parent_folder: ".. (parent folder)",
+
+    sessions_placeholder: "Search by title, message, folder or branch…",
+    sessions_loading: "Reading sessions…",
+    sessions_empty: "No Claude Code sessions",
+    sessions_none: "No matches",
+    sessions_count: of_en,
+    day_today: "Today",
+    day_yesterday: "Yesterday",
+    day_week: "Last 7 days",
+    day_older: "Older",
+    in_tab: "open in a tab",
+    other_terminal: "open in another terminal",
+    background: "in the background",
+    missing_dir: "folder no longer exists",
+    foot_resume: "↵ resume",
+    foot_focus: "↵ go to tab",
+    foot_open: "↵ open",
+    sessions_keys: "↑↓ move   esc close",
 };
 
 #[cfg(test)]
@@ -470,6 +532,13 @@ mod tests {
         let en: Vec<String> = cases.iter().map(|s| (EN.ago)(*s)).collect();
         assert_eq!(es, ["ahora", "hace 2 min", "hace 2 h", "hace 3 d"]);
         assert_eq!(en, ["now", "2 min ago", "2 h ago", "3 d ago"]);
+    }
+
+    #[test]
+    fn textos_de_sesiones() {
+        use crate::i18n::{Lang, texts};
+        assert_eq!((texts(Lang::Es).overlay.sessions_count)(4, 331), "4 de 331");
+        assert_eq!((texts(Lang::En).overlay.sessions_count)(4, 331), "4 of 331");
     }
 
     #[test]
