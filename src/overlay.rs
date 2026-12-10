@@ -100,6 +100,12 @@ pub enum Overlay {
         sel: usize,
         original: String,
     },
+    /// Sesiones pasadas de Claude Code para retomarlas (⌘O): las filas están en
+    /// `App::recent_rows`.
+    Sessions {
+        query: String,
+        sel: usize,
+    },
     /// Desplegable de una caja del prompt: lo que ofrece está en `App::picks`.
     Picker {
         query: String,
@@ -345,6 +351,16 @@ impl App {
         if self.w.overlay == Overlay::None {
             return;
         }
+        let sessions = |o: &Overlay| matches!(o, Overlay::Sessions { .. });
+        let was_sessions = sessions(&self.w.overlay);
+        self.overlay_dispatch(ctx);
+        // `logic()` apaga el hilo de las sesiones en la pasada siguiente: que la haya.
+        if was_sessions && !sessions(&self.w.overlay) {
+            ctx.request_repaint();
+        }
+    }
+
+    fn overlay_dispatch(&mut self, ctx: &egui::Context) {
         if pressed(ctx, Key::Escape) {
             self.cancel_overlay();
             return;
@@ -356,6 +372,7 @@ impl App {
             Overlay::Rename { text } => self.rename_ui(ctx, text),
             Overlay::History { sel, original } => self.history_ui(ctx, sel, original),
             Overlay::Picker { query, sel } => self.picker_ui(ctx, query, sel),
+            Overlay::Sessions { query, sel } => self.sessions_ui(ctx, query, sel),
             Overlay::Complete {
                 target,
                 items,
@@ -1235,6 +1252,7 @@ impl App {
             (o.new_window, Cmd::NewWindow),
             (o.close_window, Cmd::CloseWindow),
             (o.reopen_closed, Cmd::ReopenClosed),
+            (o.claude_sessions, Cmd::ClaudeSessions),
             (o.next_tab, Cmd::NextTab),
             (o.prev_tab, Cmd::PrevTab),
             (o.move_tab_left, Cmd::MoveTabLeft),
@@ -1397,6 +1415,284 @@ impl App {
             self.w.overlay = Overlay::None;
         } else {
             self.w.overlay = Overlay::Palette { query, sel };
+        }
+    }
+
+    /// Cuadro para retomar una sesión pasada de Claude Code (⌘O): buscador, filas de dos
+    /// líneas agrupadas por fecha y un pie con lo que hará Enter en la elegida. Las filas
+    /// (`App::recent_rows`) llegan ya con su estado: aquí no se mira el disco.
+    fn sessions_ui(&mut self, ctx: &egui::Context, mut query: String, mut sel: usize) {
+        use crate::recent::{self, Day, RowState};
+        if type_into(ctx, &mut query) {
+            sel = 0;
+        }
+        let pal = self.pal.clone();
+        let loading = self.recent_rows.is_none();
+        let all: &[recent::Row] = self.recent_rows.as_deref().unwrap_or(&[]);
+        let shown: Vec<&recent::Row> = all
+            .iter()
+            .filter(|r| recent::matches(&r.past, &query))
+            .collect();
+        let n = shown.len();
+        if pressed(ctx, Key::ArrowDown) && n > 0 {
+            sel = (sel + 1) % n;
+        }
+        if pressed(ctx, Key::ArrowUp) && n > 0 {
+            sel = (sel + n - 1) % n;
+        }
+        sel = sel.min(n.saturating_sub(1));
+        let mut run = pressed(ctx, Key::Enter).then_some(sel).filter(|_| n > 0);
+
+        let o = &i18n::t().overlay;
+        let mono = FontId::monospace(13.0);
+        let small = FontId::monospace(11.5);
+        let dirs: Vec<&std::path::Path> = shown.iter().map(|r| r.past.dir.as_path()).collect();
+        let folders = recent::folder_labels(&dirs);
+        // Cada grupo de fecha empieza donde cambia el día respecto a la fila anterior.
+        let starts: Vec<bool> = (0..n)
+            .map(|k| k == 0 || shown[k].day != shown[k - 1].day)
+            .collect();
+        const ROW_H: f32 = 46.0;
+        const HEAD_H: f32 = 24.0;
+        const MAX_H: f32 = 430.0;
+        // La primera fila a la vista lleva siempre la cabecera de su grupo, aunque el grupo
+        // empiece más arriba; las demás, solo si abren grupo.
+        let height = |from: usize, to: usize| {
+            HEAD_H
+                + (from..=to)
+                    .map(|k| ROW_H + if starts[k] && k != from { HEAD_H } else { 0.0 })
+                    .sum::<f32>()
+        };
+        // Como en la paleta: la elegida se ve siempre, con tantas filas encima como quepan.
+        let mut first = sel;
+        while first > 0 && height(first - 1, sel) <= MAX_H {
+            first -= 1;
+        }
+        let now = std::time::SystemTime::now();
+        let rect = modal(ctx, &pal, "sessions", 600.0, |ui| {
+            let (head, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+            let p = ui.painter();
+            p.text(
+                Pos2::new(head.left() + 18.0, head.center().y),
+                Align2::LEFT_CENTER,
+                "›",
+                mono.clone(),
+                pal.accent,
+            );
+            let count = if query.is_empty() {
+                all.len().to_string()
+            } else {
+                (o.sessions_count)(n, all.len())
+            };
+            let count_r = p.text(
+                Pos2::new(head.right() - 18.0, head.center().y),
+                Align2::RIGHT_CENTER,
+                if loading { String::new() } else { count },
+                small.clone(),
+                pal.muted,
+            );
+            let (shown_q, color) = if query.is_empty() {
+                (o.sessions_placeholder, pal.muted)
+            } else {
+                (query.as_str(), pal.fg)
+            };
+            let g = elided(
+                ui.ctx(),
+                shown_q,
+                &mono,
+                color,
+                count_r.left() - head.left() - 36.0 - 16.0,
+            );
+            let text_w = g.size().x;
+            p.galley(
+                Pos2::new(head.left() + 36.0, head.center().y - g.size().y / 2.0),
+                g,
+                color,
+            );
+            let caret_x = if query.is_empty() {
+                head.left() + 36.0
+            } else {
+                head.left() + 36.0 + text_w + 1.0
+            };
+            p.line_segment(
+                [
+                    Pos2::new(caret_x, head.center().y - 8.0),
+                    Pos2::new(caret_x, head.center().y + 8.0),
+                ],
+                Stroke::new(1.5, pal.accent),
+            );
+            p.line_segment(
+                [head.left_bottom(), head.right_bottom()],
+                Stroke::new(1.0, pal.border),
+            );
+
+            let empty = if loading {
+                Some(o.sessions_loading)
+            } else if all.is_empty() {
+                Some(o.sessions_empty)
+            } else if n == 0 {
+                Some(o.sessions_none)
+            } else {
+                None
+            };
+            if let Some(text) = empty {
+                let (r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+                ui.painter().text(
+                    Pos2::new(r.left() + 36.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    text,
+                    mono.clone(),
+                    pal.muted,
+                );
+            }
+            let mut used = 0.0;
+            for k in first..n {
+                let header = k == first || starts[k];
+                let need = ROW_H + if header { HEAD_H } else { 0.0 };
+                if used + need > MAX_H {
+                    break;
+                }
+                used += need;
+                let row = shown[k];
+                if header {
+                    let (r, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), HEAD_H),
+                        Sense::hover(),
+                    );
+                    let label = match row.day {
+                        Day::Today => o.day_today,
+                        Day::Yesterday => o.day_yesterday,
+                        Day::Week => o.day_week,
+                        Day::Older => o.day_older,
+                    };
+                    ui.painter().text(
+                        Pos2::new(r.left() + 18.0, r.bottom() - 6.0),
+                        Align2::LEFT_BOTTOM,
+                        label.to_uppercase(),
+                        small.clone(),
+                        pal.muted,
+                    );
+                }
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+                if resp.hovered() && ui.input(|inp| inp.pointer.delta() != Vec2::ZERO) {
+                    sel = k;
+                }
+                let p = ui.painter();
+                if k == sel {
+                    p.rect_filled(
+                        r.shrink2(Vec2::new(4.0, 1.0)),
+                        CornerRadius::same(5),
+                        pal.accent.gamma_multiply(0.16),
+                    );
+                }
+                let dim = row.state == RowState::MissingDir;
+                let top_y = r.top() + 15.0;
+                let sub_y = r.top() + 32.0;
+                if matches!(row.state, RowState::InTab(_)) {
+                    p.circle_filled(Pos2::new(r.left() + 24.0, top_y), 3.5, pal.done);
+                }
+                let secs = now
+                    .duration_since(row.past.modified)
+                    .map_or(0, |d| d.as_secs());
+                let ago_r = p.text(
+                    Pos2::new(r.right() - 18.0, top_y),
+                    Align2::RIGHT_CENTER,
+                    (o.ago)(secs),
+                    small.clone(),
+                    pal.muted,
+                );
+                let title = row.past.label();
+                let title_color = if dim { pal.muted } else { pal.fg };
+                let g = elided(
+                    ui.ctx(),
+                    &title,
+                    &mono,
+                    title_color,
+                    ago_r.left() - r.left() - 36.0 - 16.0,
+                );
+                p.galley(
+                    Pos2::new(r.left() + 36.0, top_y - g.size().y / 2.0),
+                    g,
+                    title_color,
+                );
+                let detail = match &row.state {
+                    RowState::InTab(_) => Some(o.in_tab),
+                    RowState::OtherTerminal => Some(o.other_terminal),
+                    RowState::Background => Some(o.background),
+                    RowState::MissingDir => Some(o.missing_dir),
+                    RowState::Normal => row.past.branch.as_deref(),
+                };
+                let sub = match detail {
+                    Some(d) => format!("{} · {d}", folders[k]),
+                    None => folders[k].clone(),
+                };
+                let sub_color = if dim {
+                    pal.muted.gamma_multiply(0.7)
+                } else {
+                    pal.muted
+                };
+                let g = elided(ui.ctx(), &sub, &small, sub_color, r.width() - 36.0 - 18.0);
+                p.galley(
+                    Pos2::new(r.left() + 36.0, sub_y - g.size().y / 2.0),
+                    g,
+                    sub_color,
+                );
+                if resp.clicked() {
+                    sel = k;
+                    run = Some(k);
+                }
+            }
+
+            // Pie: lo que hará Enter con la elegida (nada si está en otra terminal o su
+            // carpeta ya no existe) y las demás teclas.
+            let (foot, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+            let p = ui.painter();
+            p.line_segment(
+                [foot.left_top(), foot.right_top()],
+                Stroke::new(1.0, pal.border),
+            );
+            let enter = shown.get(sel).and_then(|r| match r.state {
+                RowState::InTab(_) => Some(o.foot_focus),
+                RowState::Background => Some(o.foot_open),
+                RowState::Normal => Some(o.foot_resume),
+                RowState::OtherTerminal | RowState::MissingDir => None,
+            });
+            let mut x = foot.left() + 18.0;
+            if let Some(enter) = enter {
+                let r = p.text(
+                    Pos2::new(x, foot.center().y),
+                    Align2::LEFT_CENTER,
+                    enter,
+                    small.clone(),
+                    pal.fg,
+                );
+                x = r.right() + 18.0;
+            }
+            p.text(
+                Pos2::new(x, foot.center().y),
+                Align2::LEFT_CENTER,
+                o.sessions_keys,
+                small.clone(),
+                pal.muted,
+            );
+        });
+
+        let target = run.and_then(|k| shown.get(k)).map(|r| r.past.clone());
+        if let Some(past) = target {
+            // Si no hay nada que hacer (abierta en otra terminal, carpeta borrada), el
+            // cuadro sigue abierto: el pie ya no ofrecía Enter.
+            self.w.overlay = Overlay::None;
+            if !self.resume_past(ctx, &past) {
+                self.w.overlay = Overlay::Sessions { query, sel };
+            }
+        } else if clicked_outside(ctx, rect) {
+            self.w.overlay = Overlay::None;
+        } else {
+            self.w.overlay = Overlay::Sessions { query, sel };
         }
     }
 

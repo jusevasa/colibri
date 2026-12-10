@@ -3,9 +3,6 @@
 //! Parte pura: no toca el disco por su cuenta ni abre hilos. Quien escanea
 //! (`~/.claude/projects/*/*.jsonl`) le pasa lectores y trozos de bytes.
 
-// Temporal: el escáner y el cuadro (tareas siguientes) aún no lo usan; quitar entonces.
-#![allow(dead_code)]
-
 use crate::switch::Switch;
 use crate::{agents, claude, proc};
 use serde_json::Value;
@@ -147,13 +144,13 @@ pub struct Past {
 }
 
 impl Past {
-    /// Título, o el primer mensaje si no hay.
+    /// Lo que se enseña como título: el título, o el primer mensaje entre «…» si no hay.
     pub fn label(&self) -> String {
-        self.title
-            .as_ref()
-            .or(self.first.as_ref())
-            .cloned()
-            .unwrap_or_default()
+        match (&self.title, &self.first) {
+            (Some(t), _) => t.clone(),
+            (None, Some(f)) => format!("«{f}»"),
+            (None, None) => String::new(),
+        }
     }
 }
 
@@ -357,6 +354,68 @@ pub fn action(p: &Past, st: &RowState, live: &[claude::Running], dir_exists: boo
             command: claude::resume_command(&p.id, "", live),
         },
     }
+}
+
+/// Una fila del cuadro: la sesión con su estado y su grupo de fecha, calculados al recibir
+/// la lista o al abrir el cuadro (no en cada cuadro: miran el disco y los procesos).
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub past: Past,
+    pub state: RowState,
+    pub day: Day,
+}
+
+/// Filas para `list`. `exists` dice si una carpeta sigue ahí (en la app, `Path::is_dir`).
+pub fn rows(
+    list: &[Past],
+    tabs: &[OpenTab],
+    live: &[claude::Running],
+    now: SystemTime,
+    utc_offset_secs: i64,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<Row> {
+    list.iter()
+        .map(|p| Row {
+            past: p.clone(),
+            state: state(p, tabs, live, exists(&p.dir)),
+            day: day(p.modified, now, utc_offset_secs),
+        })
+        .collect()
+}
+
+/// Cómo se nombra cada carpeta: su nombre, o la ruta abreviada con `~` si otra carpeta
+/// distinta de la lista se llama igual (como `agents::groups`).
+pub fn folder_labels(dirs: &[&Path]) -> Vec<String> {
+    let names: Vec<String> = dirs.iter().map(|d| proc::base_name(d)).collect();
+    // Por nombre: la primera carpeta vista y si hay otra distinta con ese nombre. Una
+    // pasada: corre en cada cuadro con el cuadro abierto y puede haber cientos de filas.
+    let mut seen: HashMap<&str, (&Path, bool)> = HashMap::new();
+    for (d, n) in dirs.iter().zip(&names) {
+        seen.entry(n.as_str())
+            .and_modify(|(first, clash)| *clash |= first != d)
+            .or_insert((d, false));
+    }
+    dirs.iter()
+        .zip(&names)
+        .map(|(d, n)| {
+            if seen[n.as_str()].1 {
+                proc::pretty_path(d)
+            } else {
+                n.clone()
+            }
+        })
+        .collect()
+}
+
+/// Diferencia de la hora local con UTC, en segundos (cambia con el horario de verano).
+pub fn utc_offset() -> i64 {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // localtime_r es reentrante: no comparte el búfer estático de localtime.
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff
 }
 
 /// Hilo que recorre las sesiones pasadas solo mientras el cuadro está abierto.
@@ -697,6 +756,59 @@ mod tests {
             ),
         );
         assert_eq!(scan(&t.0, &mut Cache::default()), vec![]);
+    }
+
+    #[test]
+    fn sin_titulo_se_ve_el_primer_mensaje_entre_comillas() {
+        let mut p = past(None, "/a", None);
+        p.first = Some("arregla esto".into());
+        assert_eq!(p.label(), "«arregla esto»");
+        p.title = Some("Arreglo".into());
+        assert_eq!(p.label(), "Arreglo");
+    }
+
+    #[test]
+    fn filas_con_estado_y_grupo() {
+        let now = utc(2026, 12, 10, 12, 0);
+        let mut hoy = con_id("s1", "/existe");
+        hoy.modified = utc(2026, 12, 10, 9, 0);
+        let mut ayer = con_id("s2", "/borrada");
+        ayer.modified = utc(2026, 12, 9, 9, 0);
+        let tabs = [OpenTab {
+            id: 7,
+            session: "s3".into(),
+            pid: 40,
+        }];
+        let mut viva = con_id("s3", "/borrada");
+        viva.modified = utc(2026, 12, 1, 9, 0);
+        let v = rows(&[hoy, ayer, viva], &tabs, &[], now, 0, |d| {
+            d == Path::new("/existe")
+        });
+        let got: Vec<(&str, RowState, Day)> = v
+            .iter()
+            .map(|r| (r.past.id.as_str(), r.state.clone(), r.day))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("s1", RowState::Normal, Day::Today),
+                ("s2", RowState::MissingDir, Day::Yesterday),
+                ("s3", RowState::InTab(7), Day::Older),
+            ]
+        );
+    }
+
+    #[test]
+    fn carpetas_con_el_mismo_nombre() {
+        let home = dirs::home_dir().unwrap();
+        let a = home.join("x/app");
+        let b = PathBuf::from("/otro/app");
+        let c = PathBuf::from("/solo/colibri");
+        let dirs = [a.as_path(), b.as_path(), c.as_path(), c.as_path()];
+        assert_eq!(
+            folder_labels(&dirs),
+            ["~/x/app", "/otro/app", "colibri", "colibri"]
+        );
     }
 
     /// Instante UTC de una fecha de diciembre de 2026 (h puede pasar de 23).

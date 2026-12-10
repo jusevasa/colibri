@@ -129,6 +129,8 @@ pub enum Cmd {
     NewWindow,
     CloseWindow,
     ReopenClosed,
+    /// Cuadro para retomar una sesión pasada de Claude Code.
+    ClaudeSessions,
     NextTab,
     PrevTab,
     MoveTabLeft,
@@ -169,6 +171,7 @@ impl Keys {
             (Cmd::NewWindow, &k.new_window),
             (Cmd::CloseWindow, &k.close_window),
             (Cmd::ReopenClosed, &k.reopen_closed),
+            (Cmd::ClaudeSessions, &k.claude_sessions),
             (Cmd::NextTab, &k.next_tab),
             (Cmd::PrevTab, &k.prev_tab),
             (Cmd::MoveTabLeft, &k.move_tab_left),
@@ -260,6 +263,10 @@ struct App {
     zoom: f32,
     ports: ports::Ports,
     show_other_ports: bool,
+    /// Sesiones pasadas de Claude Code (⌘O): el hilo que las lee y lo último que dio.
+    recent: recent::Scanner,
+    /// Filas del cuadro, con estado y grupo ya calculados; `None` hasta la primera lectura.
+    recent_rows: Option<Vec<recent::Row>>,
     script: Option<debug::Script>,
     state_path: Option<std::path::PathBuf>,
     saved: state::Saved,
@@ -457,6 +464,8 @@ impl App {
             zoom: 0.0,
             ports: ports::Ports::start(),
             show_other_ports: false,
+            recent: recent::Scanner::start(),
+            recent_rows: None,
             state_path: state::path(script.is_some()),
             script,
             saved: state::Saved::default(),
@@ -623,6 +632,7 @@ impl App {
                     cmd(m.close_tab, Cmd::CloseTab),
                     cmd(m.close_window, Cmd::CloseWindow),
                     cmd(m.reopen_closed, Cmd::ReopenClosed),
+                    cmd(m.claude_sessions, Cmd::ClaudeSessions),
                     Entry::Separator,
                     cmd(m.rename_tab, Cmd::RenameTab),
                 ],
@@ -1328,6 +1338,66 @@ impl App {
         }
     }
 
+    /// Pestañas de cualquier ventana con Claude Code en marcha y la sesión que llevan.
+    fn claude_tabs(&self) -> Vec<recent::OpenTab> {
+        self.windows()
+            .flat_map(|w| &w.sessions)
+            .filter(|s| matches!(s.agent, Some(session::Agent::Claude)))
+            .filter_map(|s| {
+                let r = s.claude.as_ref()?;
+                Some(recent::OpenTab {
+                    id: s.id,
+                    session: r.session.clone(),
+                    pid: r.pid,
+                })
+            })
+            .collect()
+    }
+
+    /// Rehace las filas del cuadro de sesiones con `list` (la nueva del hilo) o con las que
+    /// ya había. Mira el disco y los procesos: solo al llegar una lista o al abrir el cuadro.
+    fn refresh_recent(&mut self, list: Option<Vec<recent::Past>>) {
+        let list = match list {
+            Some(l) => l,
+            None => match &self.recent_rows {
+                Some(rows) => rows.iter().map(|r| r.past.clone()).collect(),
+                None => return,
+            },
+        };
+        let tabs = self.claude_tabs();
+        let live = claude::running();
+        self.recent_rows = Some(recent::rows(
+            &list,
+            &tabs,
+            &live,
+            std::time::SystemTime::now(),
+            recent::utc_offset(),
+            |d| d.is_dir(),
+        ));
+    }
+
+    /// Enter o clic en una fila del cuadro de sesiones: vuelve a mirar su estado (pudo
+    /// cambiar desde que se abrió el cuadro) y hace lo que toque. Devuelve si hizo algo.
+    fn resume_past(&mut self, ctx: &egui::Context, past: &recent::Past) -> bool {
+        let tabs = self.claude_tabs();
+        let live = claude::running();
+        let exists = past.dir.is_dir();
+        let st = recent::state(past, &tabs, &live, exists);
+        match recent::action(past, &st, &live, exists) {
+            recent::Action::Focus(id) => self.focus_session(id),
+            recent::Action::Open { dir, command } => {
+                // Si la pestaña no se pudo abrir, la activa es otra: nada de escribir ahí.
+                if self.new_tab(ctx, dir)
+                    && let Some(s) = self.w.sessions.get_mut(self.w.active)
+                {
+                    s.run_when_ready(command);
+                }
+            }
+            recent::Action::Nothing => return false,
+        }
+        true
+    }
+
     /// Trae al frente la ventana de esa pestaña y la elige (clic en una notificación).
     fn focus_session(&mut self, id: u64) {
         let win = self
@@ -1425,6 +1495,21 @@ impl App {
             Cmd::CloseWindow => ctx.send_viewport_cmd(ViewportCommand::Close),
             Cmd::ReopenClosed => {
                 self.reopen_closed();
+                ctx.request_repaint();
+            }
+            Cmd::ClaudeSessions => {
+                if matches!(self.w.overlay, overlay::Overlay::Sessions { .. }) {
+                    self.w.overlay = overlay::Overlay::None;
+                } else {
+                    // El hilo lee ya, sin esperar a la pasada siguiente de `logic()`.
+                    self.recent.switch.set(true);
+                    self.refresh_recent(None);
+                    self.w.overlay = overlay::Overlay::Sessions {
+                        query: String::new(),
+                        sel: 0,
+                    };
+                }
+                // `logic()` enciende o apaga el hilo según lo que quede abierto.
                 ctx.request_repaint();
             }
             Cmd::NextTab if n > 0 => self.select((self.w.active + 1) % n),
@@ -1595,6 +1680,7 @@ impl App {
                     match what.as_str() {
                         "prefs" => Cmd::Prefs,
                         "history" => Cmd::History,
+                        "sessions" => Cmd::ClaudeSessions,
                         "branches" | "dirs" => {
                             let at = self
                                 .w
@@ -3081,6 +3167,26 @@ impl shell::App for App {
         }
 
         self.ports.switch.set(self.show_ports || self.show_procs);
+        // El hilo de las sesiones de Claude solo lee con el cuadro abierto en alguna ventana.
+        let sessions_open = self
+            .windows()
+            .any(|w| matches!(w.overlay, overlay::Overlay::Sessions { .. }));
+        self.recent.switch.set(sessions_open);
+        let fresh = self
+            .recent
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(list) = fresh {
+            self.refresh_recent(Some(list));
+            // El hilo despertó todas las ventanas, pero la del cuadro pudo pintar antes.
+            for w in self.windows() {
+                if matches!(w.overlay, overlay::Overlay::Sessions { .. }) {
+                    w.ctx.request_repaint();
+                }
+            }
+        }
         self.monitor.switch.set(self.show_procs);
         // «Buscar actualizaciones»: apagada, el hilo no mira y el aviso desaparece. El hilo
         // despierta todas las ventanas cuando encuentra algo; aquí solo se recoge.

@@ -95,6 +95,8 @@ pub struct Keys {
     pub close_window: String,
     /// Reabre lo último que se cerró (pestaña o ventana).
     pub reopen_closed: String,
+    /// Cuadro para retomar una sesión pasada de Claude Code.
+    pub claude_sessions: String,
     pub next_tab: String,
     pub prev_tab: String,
     /// Cambia la pestaña activa de posición.
@@ -235,6 +237,7 @@ impl Default for Keys {
             new_window: "cmd+n".into(),
             close_window: "cmd+shift+w".into(),
             reopen_closed: "cmd+shift+t".into(),
+            claude_sessions: "cmd+o".into(),
             next_tab: "cmd+alt+right".into(),
             prev_tab: "cmd+alt+left".into(),
             move_tab_left: "cmd+shift+left".into(),
