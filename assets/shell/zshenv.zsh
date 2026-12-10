@@ -95,7 +95,10 @@ if [[ -o interactive ]]; then
     # Solo si de verdad se ejecutó algo (un Enter vacío o un ^C no cuentan).
     typeset -g _colibri_result=
     if (( ${+_colibri_t0} )); then
-      _colibri_result=";s=$colibri_status;t=$(( int((EPOCHREALTIME - _colibri_t0) * 1000) ))"
+      # Entero al asignarlo (`typeset -i` trunca): `int()` es de zsh/mathfunc, que no
+      # siempre está cargado, y sin él cada comando imprimía «unknown function: int».
+      typeset -i _colibri_ms=$(( (EPOCHREALTIME - _colibri_t0) * 1000 ))
+      _colibri_result=";s=$colibri_status;t=$_colibri_ms"
       unset _colibri_t0
     fi
     local last=$precmd_functions[-1]
