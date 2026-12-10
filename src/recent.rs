@@ -226,9 +226,11 @@ fn read_one(path: &Path, id: String, modified: SystemTime, len: u64) -> Option<P
     if title.is_none() && h.first.is_none() {
         return None;
     }
+    // Sin carpeta no hay dónde retomarla: no se lista.
+    let dir = h.cwd?;
     Some(Past {
         id,
-        dir: h.cwd.unwrap_or_default(),
+        dir,
         branch: h.branch,
         title,
         first: h.first,
@@ -285,6 +287,76 @@ pub fn scan(dir: &Path, cache: &mut Cache) -> Vec<Past> {
     let mut out: Vec<Past> = cache.0.values().filter_map(|(_, _, p)| p.clone()).collect();
     sorted(&mut out);
     out
+}
+
+/// Pestaña de Colibrí con Claude en marcha.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenTab {
+    pub id: u64,
+    pub session: String,
+    pub pid: i32,
+}
+
+/// Estado de una fila del cuadro.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowState {
+    /// Abierta en una pestaña de Colibrí.
+    InTab(u64),
+    /// Abierta (interactiva) en otra terminal.
+    OtherTerminal,
+    /// Sigue viva en segundo plano.
+    Background,
+    /// Su carpeta ya no existe.
+    MissingDir,
+    Normal,
+}
+
+/// Estado de `p`. Orden: pestaña > otra terminal > segundo plano > carpeta inexistente > normal.
+pub fn state(p: &Past, tabs: &[OpenTab], live: &[claude::Running], dir_exists: bool) -> RowState {
+    if let Some(t) = tabs.iter().find(|t| t.session == p.id) {
+        return RowState::InTab(t.id);
+    }
+    let other = live
+        .iter()
+        .any(|r| !r.background && r.session == p.id && !tabs.iter().any(|t| t.pid == r.pid));
+    if other {
+        return RowState::OtherTerminal;
+    }
+    if live.iter().any(|r| r.background && r.session == p.id) {
+        return RowState::Background;
+    }
+    if dir_exists {
+        RowState::Normal
+    } else {
+        RowState::MissingDir
+    }
+}
+
+/// Lo que hace Enter sobre una fila.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Focus(u64),
+    /// Pestaña nueva en `dir` (o en la carpeta por defecto) que ejecuta `command`.
+    Open {
+        dir: Option<PathBuf>,
+        command: String,
+    },
+    Nothing,
+}
+
+pub fn action(p: &Past, st: &RowState, live: &[claude::Running], dir_exists: bool) -> Action {
+    match st {
+        RowState::InTab(id) => Action::Focus(*id),
+        RowState::Background => Action::Open {
+            dir: dir_exists.then(|| p.dir.clone()),
+            command: claude::resume_command(&p.id, "", live),
+        },
+        RowState::MissingDir | RowState::OtherTerminal => Action::Nothing,
+        RowState::Normal => Action::Open {
+            dir: Some(p.dir.clone()),
+            command: claude::resume_command(&p.id, "", live),
+        },
+    }
 }
 
 /// Hilo que recorre las sesiones pasadas solo mientras el cuadro está abierto.
@@ -529,6 +601,102 @@ mod tests {
         let v = scan(&t.0, &mut Cache::default());
         assert_eq!(v[0].title.as_deref(), Some("Final"));
         assert_eq!(v[0].first.as_deref(), Some("hola"));
+    }
+
+    fn running(pid: i32, session: &str, background: bool, job: Option<&str>) -> claude::Running {
+        claude::Running {
+            pid,
+            session: session.into(),
+            background,
+            job: job.map(Into::into),
+        }
+    }
+
+    fn con_id(id: &str, dir: &str) -> Past {
+        Past {
+            id: id.into(),
+            ..past(Some("t"), dir, None)
+        }
+    }
+
+    #[test]
+    fn orden_de_estados() {
+        let p = con_id("s1", "/a");
+        let live = [
+            running(10, "s1", false, None),
+            running(11, "s1", true, Some("j1")),
+        ];
+        let tabs = [OpenTab {
+            id: 7,
+            session: "s1".into(),
+            pid: 10,
+        }];
+        assert_eq!(state(&p, &tabs, &live, true), RowState::InTab(7));
+        assert_eq!(state(&p, &[], &live, true), RowState::OtherTerminal);
+        assert_eq!(state(&p, &[], &live[1..], true), RowState::Background);
+        assert_eq!(state(&p, &[], &[], false), RowState::MissingDir);
+        assert_eq!(state(&p, &[], &[], true), RowState::Normal);
+    }
+
+    #[test]
+    fn background_sin_carpeta_abre_igual() {
+        let p = con_id("s1", "/no/existe");
+        let live = [running(11, "s1", true, Some("j1"))];
+        assert_eq!(
+            action(&p, &RowState::Background, &live, false),
+            Action::Open {
+                dir: None,
+                command: "claude attach j1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn normal_retoma() {
+        let p = con_id("s1", "/a");
+        assert_eq!(
+            action(&p, &RowState::Normal, &[], true),
+            Action::Open {
+                dir: Some(PathBuf::from("/a")),
+                command: "claude --resume s1".into()
+            }
+        );
+        assert_eq!(action(&p, &RowState::InTab(3), &[], true), Action::Focus(3));
+        assert_eq!(
+            action(&p, &RowState::MissingDir, &[], false),
+            Action::Nothing
+        );
+        assert_eq!(
+            action(&p, &RowState::OtherTerminal, &[], true),
+            Action::Nothing
+        );
+    }
+
+    #[test]
+    fn la_orden_no_lleva_la_carpeta() {
+        let p = con_id("s1", "/tmp/a b;rm -rf ~");
+        match action(&p, &RowState::Normal, &[], true) {
+            Action::Open { dir, command } => {
+                assert_eq!(command, "claude --resume s1");
+                assert_eq!(dir, Some(PathBuf::from("/tmp/a b;rm -rf ~")));
+            }
+            otra => panic!("{otra:?}"),
+        }
+    }
+
+    #[test]
+    fn sin_cwd_no_sale() {
+        let t = Tmp::new();
+        t.put(
+            "p/s1.jsonl",
+            concat!(
+                r#"{"type":"user","message":{"content":"hola"}}"#,
+                "\n",
+                r#"{"type":"ai-title","aiTitle":"Titulo"}"#,
+                "\n"
+            ),
+        );
+        assert_eq!(scan(&t.0, &mut Cache::default()), vec![]);
     }
 
     /// Instante UTC de una fecha de diciembre de 2026 (h puede pasar de 23).
