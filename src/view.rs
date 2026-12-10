@@ -480,6 +480,30 @@ fn show_grid(
         );
     }
 
+    // Orden que no existe (en el prompt que se escribe): subrayado rojo discontinuo, como en
+    // Warp (trazos de 4 px, huecos de 3, 2 px de grueso); el texto conserva su color.
+    for &(row, a, b, tok) in &paths {
+        if tok != crate::session::Tok::Unknown {
+            continue;
+        }
+        let shift = shift_of(&shifts, row);
+        let (a, b) = (a as i32 - shift, b as i32 - shift);
+        if b <= 0 {
+            continue;
+        }
+        let left = cell_pos(row, a.max(0) as usize);
+        let right = left.x + (b - a.max(0)) as f32 * m.cell_w;
+        let y = left.y + m.cell_h - 1.5;
+        let mut x = left.x;
+        while x < right {
+            painter.line_segment(
+                [Pos2::new(x, y), Pos2::new((x + 4.0).min(right), y)],
+                Stroke::new(2.0, pal.ansi[1]),
+            );
+            x += 7.0;
+        }
+    }
+
     // Cursor.
     let (shape, crow, ccol) = cursor;
     let shape = if shape == CursorShape::Block {
@@ -966,7 +990,7 @@ fn walk_row<T>(term: &Term<T>, row: i32, offset: i32, look: &Look) -> RowRuns {
             Some(crate::session::Tok::Flag) => pal.ansi[4],
             Some(crate::session::Tok::Str) => pal.ansi[3],
             Some(crate::session::Tok::Path) => pal.ansi[5],
-            None => resolve(cell.fg, look.colors, pal),
+            Some(crate::session::Tok::Unknown) | None => resolve(cell.fg, look.colors, pal),
         };
         let mut bg = resolve(cell.bg, look.colors, pal);
         if flags.contains(Flags::DIM) {
