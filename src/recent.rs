@@ -111,21 +111,20 @@ pub fn tail_title(bytes: &[u8], whole_file: bool) -> Option<String> {
     }
     let (mut custom, mut ai) = (None, None);
     for line in lines {
-        let is_custom = has(line, b"\"custom-title\"");
-        if !is_custom && !has(line, b"\"ai-title\"") {
+        // Los bytes solo descartan rápido; el tipo lo decide `type`: un `aiTitle` cuyo
+        // texto es «custom-title» no es un título personal.
+        if !has(line, b"\"custom-title\"") && !has(line, b"\"ai-title\"") {
             continue;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        let (kind, key, slot) = if is_custom {
-            ("custom-title", "customTitle", &mut custom)
-        } else {
-            ("ai-title", "aiTitle", &mut ai)
+        let (key, slot) = match v.get("type").and_then(Value::as_str) {
+            Some("custom-title") => ("customTitle", &mut custom),
+            Some("ai-title") => ("aiTitle", &mut ai),
+            _ => continue,
         };
-        if v.get("type").and_then(Value::as_str) == Some(kind)
-            && let Some(t) = v.get(key).and_then(Value::as_str).filter(|t| !t.is_empty())
-        {
+        if let Some(t) = v.get(key).and_then(Value::as_str).filter(|t| !t.is_empty()) {
             *slot = Some(t.to_string());
         }
     }
@@ -154,19 +153,27 @@ impl Past {
     }
 }
 
-/// Todas las palabras de `query` (sin mayúsculas ni tildes) aparecen en título, primer
-/// mensaje, nombre de la carpeta o rama. Una consulta vacía lo acepta todo.
-pub fn matches(p: &Past, query: &str) -> bool {
-    let hay = agents::fold(&format!(
+/// Dónde se busca: título, primer mensaje, nombre de la carpeta y rama, sin mayúsculas ni
+/// tildes. Se hace una vez por fila (`rows`), no en cada cuadro.
+fn haystack(p: &Past) -> String {
+    agents::fold(&format!(
         "{} {} {} {}",
         p.title.as_deref().unwrap_or(""),
         p.first.as_deref().unwrap_or(""),
         proc::base_name(&p.dir),
         p.branch.as_deref().unwrap_or("")
-    ));
+    ))
+}
+
+/// Todas las palabras de `query` (sin mayúsculas ni tildes) aparecen en el pajar de la
+/// fila. Una consulta vacía lo acepta todo sin más trabajo.
+pub fn matches(r: &Row, query: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
     agents::fold(query)
         .split_whitespace()
-        .all(|w| hay.contains(w))
+        .all(|w| r.hay.contains(w))
 }
 
 /// Grupo de fecha de una sesión.
@@ -309,13 +316,26 @@ pub enum RowState {
 }
 
 /// Estado de `p`. Orden: pestaña > otra terminal > segundo plano > carpeta inexistente > normal.
-pub fn state(p: &Past, tabs: &[OpenTab], live: &[claude::Running], dir_exists: bool) -> RowState {
+/// `fg`: (pestaña, pid en primer plano) de todas las pestañas: un Claude interactivo de esa
+/// sesión en primer plano de una pestaña es esa pestaña, aunque aún no se sepa su sesión.
+pub fn state(
+    p: &Past,
+    tabs: &[OpenTab],
+    fg: &[(u64, i32)],
+    live: &[claude::Running],
+    dir_exists: bool,
+) -> RowState {
     if let Some(t) = tabs.iter().find(|t| t.session == p.id) {
         return RowState::InTab(t.id);
     }
-    let other = live
-        .iter()
-        .any(|r| !r.background && r.session == p.id && !tabs.iter().any(|t| t.pid == r.pid));
+    let mut mine = live.iter().filter(|r| !r.background && r.session == p.id);
+    if let Some(&(id, _)) = mine
+        .clone()
+        .find_map(|r| fg.iter().find(|(_, pid)| *pid == r.pid))
+    {
+        return RowState::InTab(id);
+    }
+    let other = mine.any(|r| !tabs.iter().any(|t| t.pid == r.pid));
     if other {
         return RowState::OtherTerminal;
     }
@@ -341,9 +361,18 @@ pub enum Action {
     Nothing,
 }
 
+/// En segundo plano solo se puede conectar (`claude attach`) si se sabe su `jobId`; sin él,
+/// retomarla abriría una segunda copia, así que no se hace nada.
 pub fn action(p: &Past, st: &RowState, live: &[claude::Running], dir_exists: bool) -> Action {
     match st {
         RowState::InTab(id) => Action::Focus(*id),
+        RowState::Background
+            if !live
+                .iter()
+                .any(|r| r.background && r.session == p.id && r.job.is_some()) =>
+        {
+            Action::Nothing
+        }
         RowState::Background => Action::Open {
             dir: dir_exists.then(|| p.dir.clone()),
             command: claude::resume_command(&p.id, "", live),
@@ -356,29 +385,40 @@ pub fn action(p: &Past, st: &RowState, live: &[claude::Running], dir_exists: boo
     }
 }
 
-/// Una fila del cuadro: la sesión con su estado y su grupo de fecha, calculados al recibir
-/// la lista o al abrir el cuadro (no en cada cuadro: miran el disco y los procesos).
+/// Una fila del cuadro: la sesión con su estado, su grupo de fecha, el pajar de la búsqueda
+/// y cómo se nombra su carpeta, calculados al recibir la lista o al abrir el cuadro (no en
+/// cada cuadro: miran el disco y los procesos, y son cientos de filas).
 #[derive(Clone, Debug)]
 pub struct Row {
     pub past: Past,
     pub state: RowState,
     pub day: Day,
+    /// Lo que mira `matches`, ya plegado.
+    pub hay: String,
+    /// Etiqueta de la carpeta, decidida sobre todas las filas: no cambia al teclear.
+    pub folder: String,
 }
 
-/// Filas para `list`. `exists` dice si una carpeta sigue ahí (en la app, `Path::is_dir`).
+/// Filas para `list`. `exists` dice si una carpeta sigue ahí (en la app, `Path::is_dir`);
+/// `fg`, como en `state`.
 pub fn rows(
     list: &[Past],
     tabs: &[OpenTab],
+    fg: &[(u64, i32)],
     live: &[claude::Running],
     now: SystemTime,
     utc_offset_secs: i64,
     exists: impl Fn(&Path) -> bool,
 ) -> Vec<Row> {
+    let dirs: Vec<&Path> = list.iter().map(|p| p.dir.as_path()).collect();
     list.iter()
-        .map(|p| Row {
+        .zip(folder_labels(&dirs))
+        .map(|(p, folder)| Row {
             past: p.clone(),
-            state: state(p, tabs, live, exists(&p.dir)),
+            state: state(p, tabs, fg, live, exists(&p.dir)),
             day: day(p.modified, now, utc_offset_secs),
+            hay: haystack(p),
+            folder,
         })
         .collect()
 }
@@ -388,7 +428,7 @@ pub fn rows(
 pub fn folder_labels(dirs: &[&Path]) -> Vec<String> {
     let names: Vec<String> = dirs.iter().map(|d| proc::base_name(d)).collect();
     // Por nombre: la primera carpeta vista y si hay otra distinta con ese nombre. Una
-    // pasada: corre en cada cuadro con el cuadro abierto y puede haber cientos de filas.
+    // pasada: puede haber cientos de filas.
     let mut seen: HashMap<&str, (&Path, bool)> = HashMap::new();
     for (d, n) in dirs.iter().zip(&names) {
         seen.entry(n.as_str())
@@ -535,17 +575,62 @@ mod tests {
         }
     }
 
+    /// Filas de `list` sin pestañas ni procesos, todas con su carpeta.
+    fn filas(list: &[Past]) -> Vec<Row> {
+        rows(list, &[], &[], &[], SystemTime::UNIX_EPOCH, 0, |_| true)
+    }
+
     #[test]
     fn filtra_sin_tildes_y_por_palabras() {
-        let p = past(
+        let mut p = past(
             Some("Reintentos de notificación"),
             "/x/deliverynotifications-or",
             Some("feat/reintentos"),
         );
-        assert!(matches(&p, "notificacion delivery"));
-        assert!(matches(&p, "NOTIF reint"));
-        assert!(!matches(&p, "pagos"));
-        assert!(matches(&p, ""));
+        p.first = Some("Arréglalo YA".into());
+        let r = &filas(&[p])[0];
+        assert!(matches(r, "notificacion delivery"));
+        assert!(matches(r, "NOTIF reint"));
+        assert!(matches(r, "arreglalo"));
+        assert!(!matches(r, "pagos"));
+        assert!(
+            !matches(r, "x"),
+            "la ruta de la carpeta no cuenta, solo su nombre"
+        );
+        assert!(matches(r, ""));
+        assert!(matches(r, "   "));
+    }
+
+    #[test]
+    fn la_etiqueta_de_carpeta_no_cambia_al_filtrar() {
+        let home = dirs::home_dir().unwrap();
+        let a = home.join("x/app");
+        let uno = past(Some("Uno"), a.to_str().unwrap(), None);
+        let dos = past(Some("Dos"), "/otro/app", None);
+        let v = filas(&[uno, dos]);
+        let shown: Vec<&Row> = v.iter().filter(|r| matches(r, "uno")).collect();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].folder, "~/x/app");
+        assert_eq!(v[1].folder, "/otro/app");
+    }
+
+    #[test]
+    fn un_ai_title_que_dice_custom_title() {
+        let t = "{\"type\":\"ai-title\",\"aiTitle\":\"custom-title\"}\n";
+        assert_eq!(tail_title(t.as_bytes(), true), Some("custom-title".into()));
+        let t = "{\"type\":\"custom-title\",\"customTitle\":\"ai-title\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"B\"}\n";
+        assert_eq!(tail_title(t.as_bytes(), true), Some("ai-title".into()));
+    }
+
+    #[test]
+    fn el_primer_mensaje_pasado_1_mb_no_se_lee() {
+        let mut s = String::from("{\"type\":\"assistant\",\"cwd\":\"/a\"}\n");
+        let relleno = "{\"type\":\"assistant\"}\n";
+        s.push_str(&relleno.repeat((HEAD_LIMIT as usize) / relleno.len() + 1));
+        s.push_str("{\"type\":\"user\",\"message\":{\"content\":\"tarde\"}}\n");
+        let h = head(Cursor::new(s));
+        assert_eq!(h.cwd, Some(PathBuf::from("/a")));
+        assert_eq!(h.first, None);
     }
 
     #[test]
@@ -565,6 +650,9 @@ mod tests {
             day(now - Duration::from_secs(8 * 86400), now, off),
             Day::Older
         );
+        // Bordes: hace 6 días de calendario aún es «esta semana»; hace 7, ya no.
+        assert_eq!(day(loc(4, 0, 0), now, off), Day::Week);
+        assert_eq!(day(loc(3, 23, 59), now, off), Day::Older);
     }
 
     use std::fs;
@@ -690,11 +778,47 @@ mod tests {
             session: "s1".into(),
             pid: 10,
         }];
-        assert_eq!(state(&p, &tabs, &live, true), RowState::InTab(7));
-        assert_eq!(state(&p, &[], &live, true), RowState::OtherTerminal);
-        assert_eq!(state(&p, &[], &live[1..], true), RowState::Background);
-        assert_eq!(state(&p, &[], &[], false), RowState::MissingDir);
-        assert_eq!(state(&p, &[], &[], true), RowState::Normal);
+        assert_eq!(state(&p, &tabs, &[], &live, true), RowState::InTab(7));
+        assert_eq!(state(&p, &[], &[], &live, true), RowState::OtherTerminal);
+        assert_eq!(state(&p, &[], &[], &live[1..], true), RowState::Background);
+        assert_eq!(state(&p, &[], &[], &[], false), RowState::MissingDir);
+        assert_eq!(state(&p, &[], &[], &[], true), RowState::Normal);
+    }
+
+    #[test]
+    fn claude_en_primer_plano_de_una_pestana_cuenta_como_esa_pestana() {
+        let p = con_id("s1", "/a");
+        let live = [running(10, "s1", false, None)];
+        // La pestaña 4 tiene el proceso en primer plano aunque aún no sepa su sesión.
+        let fg = [(3, 99), (4, 10)];
+        assert_eq!(state(&p, &[], &fg, &live, true), RowState::InTab(4));
+        assert_eq!(
+            state(&p, &[], &[(3, 99)], &live, true),
+            RowState::OtherTerminal
+        );
+    }
+
+    #[test]
+    fn pestana_que_esta_retomando_cuenta_como_abierta() {
+        let p = con_id("s1", "/a");
+        // Lo que emite `claude_tabs` para una pestaña con `resuming`: sin pid aún.
+        let tabs = [OpenTab {
+            id: 9,
+            session: "s1".into(),
+            pid: 0,
+        }];
+        assert_eq!(state(&p, &tabs, &[], &[], true), RowState::InTab(9));
+    }
+
+    #[test]
+    fn segundo_plano_sin_job_no_hace_nada() {
+        let p = con_id("s1", "/a");
+        let live = [running(11, "s1", true, None)];
+        assert_eq!(state(&p, &[], &[], &live, true), RowState::Background);
+        assert_eq!(
+            action(&p, &RowState::Background, &live, true),
+            Action::Nothing
+        );
     }
 
     #[test]
@@ -781,7 +905,7 @@ mod tests {
         }];
         let mut viva = con_id("s3", "/borrada");
         viva.modified = utc(2026, 12, 1, 9, 0);
-        let v = rows(&[hoy, ayer, viva], &tabs, &[], now, 0, |d| {
+        let v = rows(&[hoy, ayer, viva], &tabs, &[], &[], now, 0, |d| {
             d == Path::new("/existe")
         });
         let got: Vec<(&str, RowState, Day)> = v

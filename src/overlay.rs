@@ -1429,10 +1429,7 @@ impl App {
         let pal = self.pal.clone();
         let loading = self.recent_rows.is_none();
         let all: &[recent::Row] = self.recent_rows.as_deref().unwrap_or(&[]);
-        let shown: Vec<&recent::Row> = all
-            .iter()
-            .filter(|r| recent::matches(&r.past, &query))
-            .collect();
+        let shown: Vec<&recent::Row> = all.iter().filter(|r| recent::matches(r, &query)).collect();
         let n = shown.len();
         if pressed(ctx, Key::ArrowDown) && n > 0 {
             sel = (sel + 1) % n;
@@ -1446,8 +1443,6 @@ impl App {
         let o = &i18n::t().overlay;
         let mono = FontId::monospace(13.0);
         let small = FontId::monospace(11.5);
-        let dirs: Vec<&std::path::Path> = shown.iter().map(|r| r.past.dir.as_path()).collect();
-        let folders = recent::folder_labels(&dirs);
         // Cada grupo de fecha empieza donde cambia el día respecto a la fila anterior.
         let starts: Vec<bool> = (0..n)
             .map(|k| k == 0 || shown[k].day != shown[k - 1].day)
@@ -1626,8 +1621,8 @@ impl App {
                     RowState::Normal => row.past.branch.as_deref(),
                 };
                 let sub = match detail {
-                    Some(d) => format!("{} · {d}", folders[k]),
-                    None => folders[k].clone(),
+                    Some(d) => format!("{} · {d}", row.folder),
+                    None => row.folder.clone(),
                 };
                 let sub_color = if dim {
                     pal.muted.gamma_multiply(0.7)
@@ -1684,9 +1679,11 @@ impl App {
         let target = run.and_then(|k| shown.get(k)).map(|r| r.past.clone());
         if let Some(past) = target {
             // Si no hay nada que hacer (abierta en otra terminal, carpeta borrada), el
-            // cuadro sigue abierto: el pie ya no ofrecía Enter.
+            // cuadro sigue abierto: el pie ya no ofrecía Enter. Su estado pudo cambiar desde
+            // que se abrió el cuadro: las filas se rehacen para que el pie lo diga.
             self.w.overlay = Overlay::None;
             if !self.resume_past(ctx, &past) {
+                self.refresh_recent(None);
                 self.w.overlay = Overlay::Sessions { query, sel };
             }
         } else if clicked_outside(ctx, rect) {

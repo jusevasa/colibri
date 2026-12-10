@@ -1338,19 +1338,37 @@ impl App {
         }
     }
 
-    /// Pestañas de cualquier ventana con Claude Code en marcha y la sesión que llevan.
+    /// Pestañas de cualquier ventana con Claude Code en marcha y la sesión que llevan, y
+    /// las que se abrieron para retomar una (`resuming`, aún sin pid: `0`).
     fn claude_tabs(&self) -> Vec<recent::OpenTab> {
         self.windows()
             .flat_map(|w| &w.sessions)
-            .filter(|s| matches!(s.agent, Some(session::Agent::Claude)))
             .filter_map(|s| {
-                let r = s.claude.as_ref()?;
+                let running = s
+                    .claude
+                    .as_ref()
+                    .filter(|_| matches!(s.agent, Some(session::Agent::Claude)));
+                if let Some(r) = running {
+                    return Some(recent::OpenTab {
+                        id: s.id,
+                        session: r.session.clone(),
+                        pid: r.pid,
+                    });
+                }
                 Some(recent::OpenTab {
                     id: s.id,
-                    session: r.session.clone(),
-                    pid: r.pid,
+                    session: s.resuming.clone()?,
+                    pid: 0,
                 })
             })
+            .collect()
+    }
+
+    /// (pestaña, pid en primer plano) de todas las pestañas de cualquier ventana.
+    fn tab_fgs(&self) -> Vec<(u64, i32)> {
+        self.windows()
+            .flat_map(|w| &w.sessions)
+            .map(|s| (s.id, s.fg_pid))
             .collect()
     }
 
@@ -1365,10 +1383,12 @@ impl App {
             },
         };
         let tabs = self.claude_tabs();
+        let fg = self.tab_fgs();
         let live = claude::running();
         self.recent_rows = Some(recent::rows(
             &list,
             &tabs,
+            &fg,
             &live,
             std::time::SystemTime::now(),
             recent::utc_offset(),
@@ -1380,9 +1400,10 @@ impl App {
     /// cambiar desde que se abrió el cuadro) y hace lo que toque. Devuelve si hizo algo.
     fn resume_past(&mut self, ctx: &egui::Context, past: &recent::Past) -> bool {
         let tabs = self.claude_tabs();
+        let fg = self.tab_fgs();
         let live = claude::running();
         let exists = past.dir.is_dir();
-        let st = recent::state(past, &tabs, &live, exists);
+        let st = recent::state(past, &tabs, &fg, &live, exists);
         match recent::action(past, &st, &live, exists) {
             recent::Action::Focus(id) => self.focus_session(id),
             recent::Action::Open { dir, command } => {
@@ -1391,6 +1412,8 @@ impl App {
                     && let Some(s) = self.w.sessions.get_mut(self.w.active)
                 {
                     s.run_when_ready(command);
+                    // Hasta que se vea su sesión, otro ⌘O la da por abierta aquí.
+                    s.resuming = Some(past.id.clone());
                 }
             }
             recent::Action::Nothing => return false,
@@ -1501,6 +1524,11 @@ impl App {
                 if matches!(self.w.overlay, overlay::Overlay::Sessions { .. }) {
                     self.w.overlay = overlay::Overlay::None;
                 } else {
+                    // Sobre otro cuadro (historial, sugerencias…): se cierra como con Esc,
+                    // deshaciendo lo que dejara a medias en el prompt.
+                    if !matches!(self.w.overlay, overlay::Overlay::None) {
+                        self.cancel_overlay();
+                    }
                     // El hilo lee ya, sin esperar a la pasada siguiente de `logic()`.
                     self.recent.switch.set(true);
                     self.refresh_recent(None);
