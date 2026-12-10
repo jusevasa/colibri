@@ -43,7 +43,7 @@ pub fn dir_picks(dir: &std::path::Path, files: bool) -> Vec<Pick> {
         })
         .filter(|(file, _)| files || !file)
         .collect();
-    entries.sort_by(|a, b| (a.0, a.1.to_lowercase()).cmp(&(b.0, b.1.to_lowercase())));
+    entries.sort_by_key(|a| (a.0, a.1.to_lowercase()));
     picks.extend(entries.into_iter().take(2000).map(|(file, name)| Pick {
         kind: if file { PickKind::File } else { PickKind::Dir },
         name,

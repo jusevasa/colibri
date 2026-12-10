@@ -176,7 +176,7 @@ fn plan(seen: &HashSet<Key>, spots: &[Spot], covered: impl Fn(Rect) -> bool) -> 
 }
 
 /// Rectángulos de lo que egui pinta encima del fondo en un `egui::Area` a la vista.
-fn areas_above(ctx: &Context) -> Vec<Rect> {
+pub fn areas_above(ctx: &Context) -> Vec<Rect> {
     ctx.memory(|m| {
         m.areas()
             .visible_layer_ids()

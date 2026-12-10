@@ -85,6 +85,7 @@ fn resolve(c: Color, colors: &Colors, pal: &Palette) -> Color32 {
     }
 }
 
+/// Devuelve dónde mover el puntero no cambia nada (`Quiet`), si en esta pasada lo hay.
 pub fn show(
     ui: &mut egui::Ui,
     s: &mut Session,
@@ -93,10 +94,96 @@ pub fn show(
     focused: bool,
     keyboard: bool,
     chips: bool,
-) {
+) -> Option<Quiet> {
     let t = std::time::Instant::now();
+    // El mismo rectángulo que ocupa la rejilla (`allocate_exact_size(available_size)`).
+    let quiet = quiet_zone(ui, s, ui.available_rect_before_wrap(), m);
     show_grid(ui, s, pal, m, focused, keyboard, chips);
     crate::debug::timing::add(&crate::debug::timing::GRID, t.elapsed());
+    quiet
+}
+
+/// Dónde mover el puntero no cambia nada en pantalla, según la última pasada (ver
+/// `hover_matters`): la rejilla, menos lo que reacciona al puntero encima de ella.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quiet {
+    /// La rejilla.
+    rect: Rect,
+    /// Lo que reacciona al puntero encima de la rejilla: las cajas del prompt, menús, listas.
+    pub holes: Vec<Rect>,
+    /// Esquina de la primera celda y tamaño de celda.
+    origin: Pos2,
+    cell: Vec2,
+    /// Si un enlace bajo el puntero se marca sin ⌘ (`Metrics::link_click`).
+    links: bool,
+}
+
+impl Quiet {
+    fn covers(&self, p: Pos2) -> bool {
+        self.rect.contains(p) && !self.holes.iter().any(|h| h.contains(p))
+    }
+
+    fn cell_of(&self, p: Pos2) -> (i32, i32) {
+        let d = p - self.origin;
+        (
+            (d.x / self.cell.x).floor() as i32,
+            (d.y / self.cell.y).floor() as i32,
+        )
+    }
+}
+
+/// La zona tranquila de esta pasada, o ninguna si cualquier movimiento puede cambiar algo:
+/// con un botón pulsado (seleccionar, arrastrar), con una tecla modificadora (con ⌘ se
+/// marcan enlaces y rutas) o si el programa pide los movimientos del ratón.
+fn quiet_zone(ui: &egui::Ui, s: &Session, rect: Rect, m: &Metrics) -> Option<Quiet> {
+    let (down, mods) = ui.input(|i| (i.pointer.any_down(), i.modifiers));
+    let motion = s
+        .term
+        .lock()
+        .mode()
+        .intersects(TermMode::MOUSE_MOTION | TermMode::MOUSE_DRAG);
+    (!down && mods.is_none() && !motion).then(|| Quiet {
+        rect,
+        holes: Vec::new(),
+        origin: rect.min + Vec2::new(m.pad, m.pad),
+        cell: Vec2::new(m.cell_w, m.cell_h),
+        links: m.link_click,
+    })
+}
+
+/// Si mover el puntero de `from` a `to` puede cambiar algo en pantalla y pide una pasada.
+/// egui pide una (y luego otra) con cada movimiento: moviendo el ratón por encima de la
+/// rejilla eran ~300 pasadas/s y un 10 % de CPU sin presentar ningún cuadro (medido con el
+/// paso `mouse` del guion). Dentro de la zona tranquila (`Quiet`) solo cambia algo al pasar
+/// de una celda a otra si una de las dos tiene un enlace que se marca sin ⌘ (`link`, que
+/// mira la terminal). Entrar o salir de la zona sí pide pasada: el icono del puntero, las
+/// cajas del prompt, los botones y las pestañas dependen de ella. Lo que no pide pasada
+/// no se pierde: egui recibe el movimiento igual y lo ve en la siguiente.
+pub fn hover_matters(
+    q: Option<&Quiet>,
+    from: Option<Pos2>,
+    to: Pos2,
+    link: impl Fn(Pos2) -> bool,
+) -> bool {
+    let (Some(q), Some(from)) = (q, from) else {
+        return true;
+    };
+    if !q.covers(from) || !q.covers(to) {
+        return true;
+    }
+    if q.cell_of(from) == q.cell_of(to) {
+        return false;
+    }
+    q.links && (link(from) || link(to))
+}
+
+/// Si en `pos` hay un enlace de los que se marcan sin ⌘ (direcciones web, como `link_at`
+/// sin carpeta: no se mira el disco).
+pub fn link_under(s: &Session, q: &Quiet, pos: Pos2) -> bool {
+    let term = s.term.lock();
+    let offset = term.grid().display_offset();
+    let (point, _) = grid_point_in(pos, q.origin, q.cell, s, offset);
+    link_at(&term, point, None).is_some()
 }
 
 /// Sin teclear durante este tiempo el cursor deja de parpadear y se queda encendido, como
@@ -481,17 +568,18 @@ fn show_grid(
                 }
                 _ => {
                     painter.rect_filled(cell, 0.0, cursor_color);
-                    if let Some((c, bold)) = cursor_cell_fg {
-                        if c != ' ' && c != '\0' {
-                            let font = if bold { m.bold.clone() } else { m.font.clone() };
-                            painter.text(
-                                min + Vec2::new(0.0, m.text_dy),
-                                Align2::LEFT_TOP,
-                                c,
-                                font,
-                                pal.bg,
-                            );
-                        }
+                    if let Some((c, bold)) = cursor_cell_fg
+                        && c != ' '
+                        && c != '\0'
+                    {
+                        let font = if bold { m.bold.clone() } else { m.font.clone() };
+                        painter.text(
+                            min + Vec2::new(0.0, m.text_dy),
+                            Align2::LEFT_TOP,
+                            c,
+                            font,
+                            pal.bg,
+                        );
                     }
                 }
             }
@@ -991,8 +1079,13 @@ fn row_instances(
 }
 
 fn grid_point(pos: Pos2, origin: Pos2, m: &Metrics, s: &Session, offset: usize) -> (Point, Side) {
-    let x = ((pos.x - origin.x) / m.cell_w).max(0.0);
-    let y = ((pos.y - origin.y) / m.cell_h).max(0.0);
+    grid_point_in(pos, origin, Vec2::new(m.cell_w, m.cell_h), s, offset)
+}
+
+/// `grid_point` con el tamaño de celda suelto (`Quiet` no guarda las `Metrics`).
+fn grid_point_in(pos: Pos2, origin: Pos2, cell: Vec2, s: &Session, offset: usize) -> (Point, Side) {
+    let x = ((pos.x - origin.x) / cell.x).max(0.0);
+    let y = ((pos.y - origin.y) / cell.y).max(0.0);
     let row = (y.floor() as usize).min(s.size.lines - 1);
     // Las filas pintadas sin el símbolo del prompt están corridas a la izquierda.
     let shift = s
@@ -2092,8 +2185,161 @@ fn report_mouse(
     }
 }
 
+fn key_bytes(key: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    let modified = m.shift || m.alt || m.ctrl;
+    let mod_param = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
+    let csi = |letter: char| -> Vec<u8> {
+        if modified {
+            format!("\x1b[1;{mod_param}{letter}").into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{letter}").into_bytes()
+        } else {
+            format!("\x1b[{letter}").into_bytes()
+        }
+    };
+    let tilde = |n: u8| -> Vec<u8> {
+        if modified {
+            format!("\x1b[{n};{mod_param}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        }
+    };
+
+    // Atajos estilo macOS para moverse en la línea.
+    if m.mac_cmd {
+        return match key {
+            // Con Shift: seleccionar hasta el principio o el final (Shift+Inicio/Fin).
+            Key::ArrowLeft if m.shift => Some(b"\x1b[1;2H".to_vec()),
+            Key::ArrowRight if m.shift => Some(b"\x1b[1;2F".to_vec()),
+            Key::ArrowLeft => Some(vec![0x01]),
+            Key::ArrowRight => Some(vec![0x05]),
+            Key::Backspace => Some(vec![0x15]),
+            _ => None,
+        };
+    }
+    if m.alt && !m.ctrl && !m.shift {
+        match key {
+            Key::ArrowLeft => return Some(b"\x1bb".to_vec()),
+            Key::ArrowRight => return Some(b"\x1bf".to_vec()),
+            Key::Backspace => return Some(b"\x1b\x7f".to_vec()),
+            Key::Delete => return Some(b"\x1bd".to_vec()),
+            _ => {}
+        }
+    }
+
+    let out = match key {
+        Key::Enter => {
+            // Shift+Enter / Alt+Enter = salto de línea en Claude Code y similares.
+            if m.shift || m.alt {
+                b"\x1b\r".to_vec()
+            } else {
+                vec![b'\r']
+            }
+        }
+        Key::Tab => {
+            if m.shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                vec![b'\t']
+            }
+        }
+        Key::Backspace => {
+            if m.ctrl {
+                vec![0x08]
+            } else {
+                vec![0x7f]
+            }
+        }
+        Key::Escape => vec![0x1b],
+        Key::ArrowUp => csi('A'),
+        Key::ArrowDown => csi('B'),
+        Key::ArrowRight => csi('C'),
+        Key::ArrowLeft => csi('D'),
+        Key::Home => csi('H'),
+        Key::End => csi('F'),
+        Key::Insert => tilde(2),
+        Key::Delete => tilde(3),
+        Key::PageUp => tilde(5),
+        Key::PageDown => tilde(6),
+        Key::F1 => b"\x1bOP".to_vec(),
+        Key::F2 => b"\x1bOQ".to_vec(),
+        Key::F3 => b"\x1bOR".to_vec(),
+        Key::F4 => b"\x1bOS".to_vec(),
+        Key::F5 => tilde(15),
+        Key::F6 => tilde(17),
+        Key::F7 => tilde(18),
+        Key::F8 => tilde(19),
+        Key::F9 => tilde(20),
+        Key::F10 => tilde(21),
+        Key::F11 => tilde(23),
+        Key::F12 => tilde(24),
+        _ if m.ctrl => {
+            let byte = match key {
+                Key::Space => 0,
+                Key::OpenBracket => 27,
+                Key::Backslash => 28,
+                Key::CloseBracket => 29,
+                Key::Slash | Key::Minus => 31,
+                _ => {
+                    let name = key.name();
+                    let b = name.as_bytes();
+                    if b.len() == 1 && b[0].is_ascii_uppercase() {
+                        b[0] - b'A' + 1
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            if m.alt { vec![0x1b, byte] } else { vec![byte] }
+        }
+        _ => return None,
+    };
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
+    /// Mover el ratón por la rejilla solo pide pasada si algo puede cambiar: si sale o entra
+    /// de la zona (o de una caja del prompt) o si pasa de una celda a otra con un enlace en
+    /// alguna de las dos. Si la pidiera siempre, eran ~300 pasadas/s sin nada que presentar.
+    #[test]
+    fn mover_el_raton_por_la_rejilla_solo_pide_pasada_si_algo_cambia() {
+        use super::{Quiet, hover_matters};
+        use egui::{Pos2, Rect, pos2, vec2};
+        let q = Quiet {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+            holes: vec![Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 20.0))],
+            origin: pos2(8.0, 8.0),
+            cell: vec2(8.0, 16.0),
+            links: true,
+        };
+        let none = |_: Pos2| false;
+        let link = |p: Pos2| p.x > 290.0;
+        let (a, b) = (pos2(200.0, 200.0), pos2(300.0, 300.0));
+        // En la misma celda o entre celdas sin enlace, nada.
+        assert!(!hover_matters(Some(&q), Some(a), pos2(201.0, 201.0), none));
+        assert!(!hover_matters(Some(&q), Some(a), b, none));
+        // Hacia un enlace o desde él (sin ⌘ se marca), sí.
+        assert!(hover_matters(Some(&q), Some(a), b, link));
+        assert!(hover_matters(Some(&q), Some(b), a, link));
+        // Dentro de la misma celda, aunque sea un enlace, nada (ya está marcado).
+        assert!(!hover_matters(Some(&q), Some(b), pos2(301.0, 301.0), link));
+        // Sin enlaces de un clic, el enlace no cambia nada sin ⌘.
+        let plain = Quiet {
+            links: false,
+            ..q.clone()
+        };
+        assert!(!hover_matters(Some(&plain), Some(a), b, link));
+        // Salir o entrar de la rejilla o de una caja del prompt, sí.
+        assert!(hover_matters(Some(&q), Some(a), pos2(900.0, 200.0), none));
+        assert!(hover_matters(Some(&q), Some(pos2(900.0, 200.0)), a, none));
+        assert!(hover_matters(Some(&q), Some(a), pos2(20.0, 15.0), none));
+        // Sin zona (botón pulsado, ⌘, ratón pedido por el programa) o sin posición, siempre.
+        assert!(hover_matters(None, Some(a), pos2(201.0, 201.0), none));
+        assert!(hover_matters(Some(&q), None, pos2(201.0, 201.0), none));
+    }
+
     /// Las cajas suben 7 px si cabe; con filas bajas (letra pequeña) solo lo que deja la
     /// fila vacía de encima, sin tocar la de más arriba ni la raya.
     #[test]
@@ -2475,117 +2721,4 @@ mod tests {
         );
         assert!(mouse_seq(0, 300, 1, true, false).is_none());
     }
-}
-
-fn key_bytes(key: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
-    let app_cursor = mode.contains(TermMode::APP_CURSOR);
-    let modified = m.shift || m.alt || m.ctrl;
-    let mod_param = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
-    let csi = |letter: char| -> Vec<u8> {
-        if modified {
-            format!("\x1b[1;{mod_param}{letter}").into_bytes()
-        } else if app_cursor {
-            format!("\x1bO{letter}").into_bytes()
-        } else {
-            format!("\x1b[{letter}").into_bytes()
-        }
-    };
-    let tilde = |n: u8| -> Vec<u8> {
-        if modified {
-            format!("\x1b[{n};{mod_param}~").into_bytes()
-        } else {
-            format!("\x1b[{n}~").into_bytes()
-        }
-    };
-
-    // Atajos estilo macOS para moverse en la línea.
-    if m.mac_cmd {
-        return match key {
-            // Con Shift: seleccionar hasta el principio o el final (Shift+Inicio/Fin).
-            Key::ArrowLeft if m.shift => Some(b"\x1b[1;2H".to_vec()),
-            Key::ArrowRight if m.shift => Some(b"\x1b[1;2F".to_vec()),
-            Key::ArrowLeft => Some(vec![0x01]),
-            Key::ArrowRight => Some(vec![0x05]),
-            Key::Backspace => Some(vec![0x15]),
-            _ => None,
-        };
-    }
-    if m.alt && !m.ctrl && !m.shift {
-        match key {
-            Key::ArrowLeft => return Some(b"\x1bb".to_vec()),
-            Key::ArrowRight => return Some(b"\x1bf".to_vec()),
-            Key::Backspace => return Some(b"\x1b\x7f".to_vec()),
-            Key::Delete => return Some(b"\x1bd".to_vec()),
-            _ => {}
-        }
-    }
-
-    let out = match key {
-        Key::Enter => {
-            // Shift+Enter / Alt+Enter = salto de línea en Claude Code y similares.
-            if m.shift || m.alt {
-                b"\x1b\r".to_vec()
-            } else {
-                vec![b'\r']
-            }
-        }
-        Key::Tab => {
-            if m.shift {
-                b"\x1b[Z".to_vec()
-            } else {
-                vec![b'\t']
-            }
-        }
-        Key::Backspace => {
-            if m.ctrl {
-                vec![0x08]
-            } else {
-                vec![0x7f]
-            }
-        }
-        Key::Escape => vec![0x1b],
-        Key::ArrowUp => csi('A'),
-        Key::ArrowDown => csi('B'),
-        Key::ArrowRight => csi('C'),
-        Key::ArrowLeft => csi('D'),
-        Key::Home => csi('H'),
-        Key::End => csi('F'),
-        Key::Insert => tilde(2),
-        Key::Delete => tilde(3),
-        Key::PageUp => tilde(5),
-        Key::PageDown => tilde(6),
-        Key::F1 => b"\x1bOP".to_vec(),
-        Key::F2 => b"\x1bOQ".to_vec(),
-        Key::F3 => b"\x1bOR".to_vec(),
-        Key::F4 => b"\x1bOS".to_vec(),
-        Key::F5 => tilde(15),
-        Key::F6 => tilde(17),
-        Key::F7 => tilde(18),
-        Key::F8 => tilde(19),
-        Key::F9 => tilde(20),
-        Key::F10 => tilde(21),
-        Key::F11 => tilde(23),
-        Key::F12 => tilde(24),
-        _ if m.ctrl => {
-            let byte = match key {
-                Key::Space => 0,
-                Key::OpenBracket => 27,
-                Key::Backslash => 28,
-                Key::CloseBracket => 29,
-                Key::Slash | Key::Minus => 31,
-                _ => {
-                    let name = key.name();
-                    let b = name.as_bytes();
-                    if b.len() == 1 && b[0].is_ascii_uppercase() {
-                        b[0] - b'A' + 1
-                    } else {
-                        return None;
-                    }
-                }
-            };
-            if m.alt { vec![0x1b, byte] } else { vec![byte] }
-        }
-        _ => return None,
-    };
-    Some(out)
 }

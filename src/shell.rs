@@ -62,6 +62,13 @@ pub trait App {
 
     /// La interfaz; solo corre si la ventana se ve.
     fn ui(&mut self, win: WindowId, ui: &mut egui::Ui);
+
+    /// El puntero se movió a `pos` (en puntos): si hace falta una pasada para verlo. egui
+    /// recibe el movimiento igual y lo ve en la siguiente pasada, haga falta o no. Por
+    /// defecto, siempre.
+    fn pointer_moved(&mut self, _win: WindowId, _pos: egui::Pos2) -> bool {
+        true
+    }
 }
 
 /// El bucle de eventos, para despertar ventanas desde cualquier hilo (`wake_all`).
@@ -188,6 +195,20 @@ enum UserEvent {
     Wake(WindowId),
     /// Un hilo de fondo pide repintar todas las ventanas (`wake_all`).
     RepaintAll,
+    /// Movimiento del puntero simulado por el guion de depuración (paso `mouse`): pasa por el
+    /// mismo camino que uno de verdad (`Runner::pointer_moved`).
+    Cursor { win: WindowId, pos: egui::Pos2 },
+}
+
+/// Simula que el puntero se mueve a `pos` (en puntos) en esa ventana, como lo haría el
+/// sistema (solo para el guion de depuración). Desde cualquier hilo.
+pub fn simulate_cursor(win: WindowId, pos: egui::Pos2) {
+    if let Some(proxy) = PROXY.get() {
+        let _ = proxy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send_event(UserEvent::Cursor { win, pos });
+    }
 }
 
 /// Qué corre una pasada.
@@ -928,7 +949,9 @@ impl Running {
         }
     }
 
-    fn on_window_event(&mut self, event: &WindowEvent) {
+    /// `quiet`: el evento no cambia nada en pantalla (un movimiento del puntero que no
+    /// importa): egui lo recibe, pero sin pedir pasada.
+    fn on_window_event(&mut self, event: &WindowEvent, quiet: bool) {
         match event {
             WindowEvent::Occluded(occluded) => self.info.occluded = Some(*occluded),
             WindowEvent::CloseRequested => {
@@ -942,7 +965,7 @@ impl Running {
         // Todo lo demás (teclado, composición de texto, ratón, archivos soltados, cambio
         // de escala o de tamaño) lo traduce egui-winit.
         let response = self.state.on_window_event(&self.window, event);
-        if response.repaint {
+        if response.repaint && !quiet {
             self.repaint_now();
         }
     }
@@ -1003,6 +1026,19 @@ impl<F: FnOnce() -> Box<dyn App>> ApplicationHandler<UserEvent> for Runner<F> {
                     }
                 }
             }
+            UserEvent::Cursor { win, pos } => {
+                if let (Some(run), Some(app)) =
+                    (self.windows.get_mut(&win), self.app.as_deref_mut())
+                {
+                    run.state
+                        .egui_input_mut()
+                        .events
+                        .push(egui::Event::PointerMoved(pos));
+                    if app.pointer_moved(win, pos) {
+                        run.repaint_now();
+                    }
+                }
+            }
             UserEvent::Wake(win) => {
                 if let Some(run) = self.windows.get_mut(&win) {
                     run.wake_sent.store(false, Ordering::Release);
@@ -1031,7 +1067,16 @@ impl<F: FnOnce() -> Box<dyn App>> ApplicationHandler<UserEvent> for Runner<F> {
                 run.redraw_deadline = None;
                 run.pass(app, event_loop, Mode::Full);
             } else {
-                run.on_window_event(&event);
+                // Mover el puntero solo pide pasada si cambia algo (`App::pointer_moved`).
+                let quiet = match &event {
+                    WindowEvent::CursorMoved { position, .. } => {
+                        let ppp = egui_winit::pixels_per_point(&run.ctx, &run.window);
+                        let pos = egui::pos2(position.x as f32 / ppp, position.y as f32 / ppp);
+                        !app.pointer_moved(win, pos)
+                    }
+                    _ => false,
+                };
+                run.on_window_event(&event, quiet);
             }
         }
         self.after_event(event_loop);
