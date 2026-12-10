@@ -811,6 +811,21 @@ mod tests {
         );
     }
 
+    /// Medida (no corre sola): lee la carpeta REAL de Claude Code, solo leyendo, e imprime
+    /// únicamente cuántas sesiones hay y cuánto tarda cada pasada, nunca su contenido.
+    /// `cargo test --release recent::tests::medir -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn medir() {
+        let dir = projects_dir().unwrap();
+        let mut cache = Cache::default();
+        for pasada in 1..=2 {
+            let t = std::time::Instant::now();
+            let n = scan(&dir, &mut cache).len();
+            println!("pasada {pasada}: {n} sesiones en {:?}", t.elapsed());
+        }
+    }
+
     /// Instante UTC de una fecha de diciembre de 2026 (h puede pasar de 23).
     fn utc(y: u64, m: u64, d: u64, h: u64, min: u64) -> SystemTime {
         assert_eq!((y, m), (2026, 12));
