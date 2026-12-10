@@ -125,9 +125,6 @@ pub struct T {
     pub detail_entries: fn(usize) -> String,
     /// Tamaño y hace cuánto se modificó un archivo.
     pub detail_file: fn(&str, &str) -> String,
-    /// «12 opciones», sin nada elegido.
-    pub options: fn(usize) -> String,
-    pub complete_keys: &'static str,
 
     // Desplegables de las cajas del prompt (ramas y carpetas).
     pub search_branch: &'static str,
@@ -225,22 +222,6 @@ fn starting_with_es(text: &str) -> String {
 
 fn starting_with_en(text: &str) -> String {
     format!("starting with “{text}”")
-}
-
-fn options_es(n: usize) -> String {
-    if n == 1 {
-        "1 opción".to_string()
-    } else {
-        format!("{n} opciones")
-    }
-}
-
-fn options_en(n: usize) -> String {
-    if n == 1 {
-        "1 option".to_string()
-    } else {
-        format!("{n} options")
-    }
 }
 
 pub const ES: T = T {
@@ -353,8 +334,6 @@ pub const ES: T = T {
         }
     },
     detail_file: |size, ago| format!("{size} · modificado {ago}"),
-    options: options_es,
-    complete_keys: "⇥ ↑↓ elegir  ·  escribe para filtrar  ·  esc cerrar",
 
     search_branch: "Buscar rama…",
     new_tab_folder: "Carpeta para la sesión nueva…  ·  → entra  ·  ↩ abre aquí",
@@ -492,8 +471,6 @@ pub const EN: T = T {
         }
     },
     detail_file: |size, ago| format!("{size} · modified {ago}"),
-    options: options_en,
-    complete_keys: "⇥ ↑↓ choose  ·  type to filter  ·  esc close",
 
     search_branch: "Search branches…",
     new_tab_folder: "Folder for the new session…  ·  → go in  ·  ↩ open here",
@@ -543,9 +520,6 @@ mod tests {
 
     #[test]
     fn plurales() {
-        assert_eq!((ES.options)(5), "5 opciones");
-        assert_eq!((EN.options)(1), "1 option");
-        assert_eq!((EN.options)(2), "2 options");
         assert_eq!((ES.lines)(5000), "5000 líneas");
         assert_eq!((EN.lines)(1), "1 line");
         assert_eq!((EN.lines)(5000), "5000 lines");

@@ -1044,6 +1044,15 @@ impl App {
                 let x = s.cursor_px.map_or(0.0, |c| {
                     c.left() - target.token.chars().count() as f32 * c.width()
                 });
+                // Como en Warp, lo que comparten las opciones se escribe ya. Si queda una
+                // sola, no hay lista; si no, se abre con la línea de antes, así que se rehace
+                // (filtrada) en la pasada siguiente.
+                if let Some((text, close)) = complete::common_fill(&target, &items) {
+                    s.replace_word(target.token.chars().count(), &text);
+                    if close {
+                        return;
+                    }
+                }
                 self.w.overlay = overlay::Overlay::Complete {
                     line,
                     target,
