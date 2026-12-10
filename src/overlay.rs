@@ -343,6 +343,25 @@ fn modal(
     out.response.rect
 }
 
+/// Texto que se lee sobre `bg`: casi negro sobre colores claros y blanco sobre oscuros (por
+/// la luminancia relativa, como hace Warp con su acento).
+fn readable_on(bg: Color32) -> Color32 {
+    let lin = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let l = 0.2126 * lin(bg.r()) + 0.7152 * lin(bg.g()) + 0.0722 * lin(bg.b());
+    if l > 0.4 {
+        Color32::from_gray(16)
+    } else {
+        Color32::WHITE
+    }
+}
+
 fn clicked_outside(ctx: &egui::Context, rect: Rect) -> bool {
     ctx.input(|i| {
         i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))
@@ -658,7 +677,8 @@ impl App {
     }
 
     /// Cierra el overlay deshaciendo lo que hubiera dejado a medias en el prompt: el
-    /// historial devuelve lo que estaba escrito y las sugerencias, la palabra original.
+    /// historial devuelve lo que estaba escrito. (Las sugerencias no escriben nada hasta
+    /// que se acepta una.)
     pub fn cancel_overlay(&mut self) {
         let overlay = std::mem::replace(&mut self.w.overlay, Overlay::None);
         self.w.pick_new_tab = false;
@@ -669,15 +689,6 @@ impl App {
         match overlay {
             Overlay::History { original, .. } if original.is_empty() => s.input(vec![0x15]),
             Overlay::History { original, .. } => s.insert_command(&original),
-            Overlay::Complete {
-                target,
-                items,
-                sel: Some(i),
-                ..
-            } => {
-                let written = crate::complete::replacement(&target, &items[i]);
-                s.replace_word(written.chars().count(), &target.token);
-            }
             _ => {}
         }
     }
@@ -905,7 +916,17 @@ impl App {
         }
         let n = items.len();
         let mut next = sel;
-        if pressed(ctx, Key::ArrowDown) || pressed(ctx, Key::Tab) {
+        // Como en Warp: Tab primero rellena lo que comparten las opciones y, si no hay nada
+        // que añadir, avanza. Moverse solo marca la fila: lo elegido se escribe con Enter
+        // (⌘Enter, además, lo ejecuta).
+        let mut fill = None;
+        if pressed(ctx, Key::Tab) {
+            match complete::common_fill(&target, &items) {
+                Some(f) => fill = Some(f),
+                None => next = Some(sel.map_or(0, |i| (i + 1) % n)),
+            }
+        }
+        if pressed(ctx, Key::ArrowDown) {
             next = Some(sel.map_or(0, |i| (i + 1) % n));
         }
         if pressed(ctx, Key::ArrowUp)
@@ -913,18 +934,20 @@ impl App {
         {
             next = Some(sel.map_or(n - 1, |i| (i + n - 1) % n));
         }
-        let mut accept = sel.is_some() && pressed(ctx, Key::Enter);
+        let mut run =
+            next.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+        let mut accept = run || (next.is_some() && pressed(ctx, Key::Enter));
 
-        const VISIBLE: usize = 8;
-        const ROW: f32 = 28.0;
-        const FOOT: f32 = 26.0;
+        // Medidas de la lista de Warp: 330 de ancho, unas 7 filas y sin pie.
+        const VISIBLE: usize = 7;
+        const ROW: f32 = 24.0;
+        const PAD: f32 = 6.0;
         let pal = self.pal.clone();
-        let o = &i18n::t().overlay;
-        let mono = FontId::monospace(12.5);
-        let small = FontId::proportional(11.0);
+        let mono = FontId::monospace(11.5);
+        let small = FontId::proportional(10.0);
         let screen = ctx.content_rect();
-        let width = 440.0_f32.min(screen.width() - 16.0);
-        let height = n.min(VISIBLE) as f32 * ROW + FOOT + 8.0;
+        let width = 330.0_f32.min(screen.width() - 16.0);
+        let height = n.min(VISIBLE) as f32 * ROW + 2.0 * PAD;
         let cursor = s.cursor_px.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(screen.left() + 16.0, screen.bottom() - 40.0),
@@ -944,8 +967,11 @@ impl App {
         let first = (shown + 1).saturating_sub(VISIBLE);
         let last = (first + VISIBLE).min(n);
         let needle = target.prefix.to_lowercase();
+        // La fila elegida va sobre el acento, con el texto en el color que se lea encima.
+        let on_accent = readable_on(pal.accent);
 
         let mut hovered = None;
+        let mut tops = Vec::with_capacity(last - first);
         let out = egui::Area::new(Id::unique("complete"))
             .order(Order::Foreground)
             .fixed_pos(Pos2::new(x_at, y))
@@ -953,45 +979,54 @@ impl App {
                 egui::Frame::new()
                     .fill(pal.panel)
                     .stroke(Stroke::new(1.0, pal.border))
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(6))
                     .show(ui, |ui| {
                         ui.set_width(width);
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        ui.add_space(4.0);
+                        ui.add_space(PAD);
                         for (i, item) in items.iter().enumerate().take(last).skip(first) {
                             let (r, resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), ROW),
                                 Sense::click(),
                             );
+                            tops.push((i, r.top()));
                             if resp.hovered() {
                                 hovered = Some(i);
                             }
                             if resp.clicked() {
                                 next = Some(i);
                                 accept = true;
+                                run = false;
                             }
                             let chosen = next == Some(i);
                             let p = ui.painter();
                             if chosen {
-                                p.rect_filled(
-                                    r.shrink2(Vec2::new(4.0, 1.0)),
-                                    CornerRadius::same(5),
-                                    pal.accent.gamma_multiply(0.22),
-                                );
+                                p.rect_filled(r, CornerRadius::ZERO, pal.accent);
                             } else if resp.hovered() {
-                                p.rect_filled(
-                                    r.shrink2(Vec2::new(4.0, 1.0)),
-                                    CornerRadius::same(5),
-                                    pal.fg.gamma_multiply(0.04),
+                                p.rect_filled(r, CornerRadius::ZERO, pal.fg.gamma_multiply(0.04));
+                            }
+                            // Raya entre filas (no tras la última).
+                            if i + 1 < last && !chosen && next != Some(i + 1) {
+                                p.line_segment(
+                                    [r.left_bottom(), r.right_bottom()],
+                                    Stroke::new(1.0, pal.border.gamma_multiply(0.6)),
                                 );
                             }
-                            let icon = Pos2::new(r.left() + 20.0, r.center().y);
-                            let icon_color = if chosen { pal.fg } else { pal.muted };
+                            let (strong, text, faint) = if chosen {
+                                (
+                                    on_accent,
+                                    on_accent.gamma_multiply(0.85),
+                                    on_accent.gamma_multiply(0.7),
+                                )
+                            } else {
+                                (pal.fg, pal.fg.gamma_multiply(0.7), pal.muted)
+                            };
+                            let icon = Pos2::new(r.left() + 18.0, r.center().y);
                             if item.is_branch() {
-                                crate::branch_icon(p, icon, icon_color);
+                                crate::branch_icon(p, icon, text);
                             } else if item.kind == crate::complete::Kind::Command {
                                 // «>_» de terminal.
-                                let st = Stroke::new(1.2, icon_color);
+                                let st = Stroke::new(1.2, text);
                                 let c = icon + Vec2::new(-3.0, 0.0);
                                 p.line_segment([c + Vec2::new(-2.5, -3.5), c], st);
                                 p.line_segment([c, c + Vec2::new(-2.5, 3.5)], st);
@@ -1000,9 +1035,9 @@ impl App {
                                     st,
                                 );
                             } else {
-                                crate::file_icon(p, icon, item.is_dir(), icon_color);
+                                crate::file_icon(p, icon, item.is_dir(), text);
                             }
-                            // El trozo que coincide con lo tecleado va resaltado.
+                            // El trozo que coincide con lo tecleado va más claro.
                             let name = if item.is_dir() {
                                 format!("{}/", item.name)
                             } else {
@@ -1014,9 +1049,9 @@ impl App {
                                 .filter(|at| !needle.is_empty() && name.is_char_boundary(*at))
                                 .filter(|at| name.is_char_boundary(at + needle.len()));
                             let mut job = egui::text::LayoutJob::default();
-                            let mut add = |text: &str, color: Color32| {
+                            let mut add = |part: &str, color: Color32| {
                                 job.append(
-                                    text,
+                                    part,
                                     0.0,
                                     egui::TextFormat {
                                         font_id: mono.clone(),
@@ -1025,85 +1060,54 @@ impl App {
                                     },
                                 );
                             };
-                            let dim = if chosen {
-                                pal.fg
-                            } else {
-                                pal.fg.gamma_multiply(0.7)
-                            };
                             match hit {
                                 Some(at) => {
-                                    add(&name[..at], dim);
-                                    add(&name[at..at + needle.len()], pal.accent);
-                                    add(&name[at + needle.len()..], dim);
+                                    add(&name[..at], text);
+                                    add(&name[at..at + needle.len()], strong);
+                                    add(&name[at + needle.len()..], text);
                                 }
-                                None => add(&name, dim),
+                                None => add(&name, text),
                             }
                             let kind = kind_label(item.kind);
                             let kind_w = ui
                                 .ctx()
                                 .fonts_mut(|f| {
-                                    f.layout_no_wrap(kind.to_string(), small.clone(), pal.muted)
+                                    f.layout_no_wrap(kind.to_string(), small.clone(), faint)
                                 })
                                 .size()
-                                .x
-                                .max(64.0);
+                                .x;
                             job.wrap = egui::text::TextWrapping::truncate_at_width(
-                                r.width() - 40.0 - kind_w - 12.0,
+                                r.width() - 32.0 - kind_w - 20.0,
                             );
                             let g = ui.ctx().fonts_mut(|f| f.layout_job(job));
                             p.galley(
-                                Pos2::new(r.left() + 36.0, r.center().y - g.size().y / 2.0),
+                                Pos2::new(r.left() + 32.0, r.center().y - g.size().y / 2.0),
                                 g,
-                                pal.fg,
+                                text,
                             );
                             p.text(
-                                Pos2::new(r.right() - 14.0, r.center().y),
+                                Pos2::new(r.right() - 10.0, r.center().y),
                                 Align2::RIGHT_CENTER,
                                 kind,
                                 small.clone(),
-                                pal.muted,
+                                faint,
                             );
                         }
-                        ui.add_space(4.0);
-                        let (foot, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), FOOT),
-                            Sense::hover(),
-                        );
-                        let p = ui.painter();
-                        p.line_segment(
-                            [foot.left_top(), foot.right_top()],
-                            Stroke::new(1.0, pal.border),
-                        );
-                        let count = match next {
-                            Some(i) => (o.of)(i + 1, n),
-                            None => (o.options)(n),
-                        };
-                        p.text(
-                            Pos2::new(foot.left() + 14.0, foot.center().y),
-                            Align2::LEFT_CENTER,
-                            count,
-                            small.clone(),
-                            pal.muted,
-                        );
-                        p.text(
-                            Pos2::new(foot.right() - 14.0, foot.center().y),
-                            Align2::RIGHT_CENTER,
-                            o.complete_keys,
-                            small.clone(),
-                            pal.muted,
-                        );
+                        ui.add_space(PAD);
                     });
             });
         // Su fundido de entrada (el de egui) sale fluido.
         fade_in(ctx, Id::unique("complete"));
 
-        // Panel de detalles a la derecha: la fila bajo el puntero, si no la elegida, si no la
-        // primera que se ve. Si no cabe en la ventana, no se pinta.
-        const DETAIL_W: f32 = 240.0;
-        let panel_x = x_at + width + 8.0;
-        if let Some(item) = items.get(hovered.or(next).unwrap_or(first))
+        // Globo de detalles a la derecha, a la altura de la fila bajo el puntero o la elegida,
+        // y solo si hay algo que contar de ella. Si no cabe en la ventana, no se pinta.
+        const DETAIL_W: f32 = 300.0;
+        let panel_x = x_at + width + 4.0;
+        if let Some(i) = hovered.or(next)
+            && let Some(&(_, top)) = tops.iter().find(|(j, _)| *j == i)
             && panel_x + DETAIL_W <= screen.right() - 8.0
         {
+            let item = &items[i];
             let key = complete::detail_key(&target, item);
             if detail.as_ref().is_none_or(|(seen, _)| *seen != key) {
                 let found = complete::detail(
@@ -1115,29 +1119,29 @@ impl App {
                 );
                 detail = Some((key, found));
             }
-            let info = detail.as_ref().and_then(|(_, d)| d.clone());
-            self.complete_detail(ctx, item, info, Pos2::new(panel_x, y), DETAIL_W);
+            if let Some(info) = detail.as_ref().and_then(|(_, d)| d.clone()) {
+                self.complete_detail(ctx, item, info, Pos2::new(panel_x, top), DETAIL_W);
+            }
         }
 
-        // Lo elegido se escribe en el prompt en lugar de lo que hubiera (la palabra
-        // original o la opción anterior).
-        if next != sel
-            && let (Some(i), Some(s)) = (next, self.w.sessions.get_mut(self.w.active))
+        if let Some((text, close)) = fill
+            && let Some(s) = self.w.sessions.get_mut(self.w.active)
         {
-            let written = match sel {
-                Some(j) => complete::replacement(&target, &items[j]),
-                None => target.token.clone(),
-            };
+            // La lista se rehace en la pasada siguiente, al ver la línea cambiada.
+            s.replace_word(target.token.chars().count(), &text);
+            accept = close;
+            ctx.request_repaint();
+        } else if accept && let (Some(i), Some(s)) = (next, self.w.sessions.get_mut(self.w.active))
+        {
             s.replace_word(
-                written.chars().count(),
+                target.token.chars().count(),
                 &complete::replacement(&target, &items[i]),
             );
-            match s.prompt_line() {
-                Some(l) => line = l.to_string(),
-                None => accept = true,
+            if run {
+                s.input(b"\r".to_vec());
             }
-            sel = next;
         }
+        sel = next;
         if accept || clicked_outside(ctx, out.response.rect) {
             self.w.overlay = Overlay::None;
         } else {
@@ -1159,7 +1163,7 @@ impl App {
         &self,
         ctx: &egui::Context,
         item: &crate::complete::Item,
-        info: Option<crate::complete::Detail>,
+        info: crate::complete::Detail,
         at: Pos2,
         width: f32,
     ) {
@@ -1178,19 +1182,18 @@ impl App {
         };
         // Texto principal y, debajo, más apagado.
         let (main, extra): (Option<String>, Option<String>) = match info {
-            Some(Detail::Commit { at, subject }) => (Some(subject), Some(ago(at))),
-            Some(Detail::Entries(n)) => (Some((o.detail_entries)(n)), None),
-            Some(Detail::File { bytes, modified }) => (
+            Detail::Commit { at, subject } => (Some(subject), Some(ago(at))),
+            Detail::Entries(n) => (Some((o.detail_entries)(n)), None),
+            Detail::File { bytes, modified } => (
                 Some((o.detail_file)(
                     &crate::complete::human_size(bytes),
                     &ago(modified),
                 )),
                 None,
             ),
-            Some(Detail::Alias(value)) => (Some((o.detail_alias)(&value)), None),
-            Some(Detail::Builtin) => (Some(o.detail_builtin.to_string()), None),
-            Some(Detail::Path(path)) => (None, Some(path)),
-            None => (None, None),
+            Detail::Alias(value) => (Some((o.detail_alias)(&value)), None),
+            Detail::Builtin => (Some(o.detail_builtin.to_string()), None),
+            Detail::Path(path) => (None, Some(path)),
         };
         let id = Id::unique("complete-detail");
         egui::Area::new(id)
@@ -1201,7 +1204,7 @@ impl App {
                 egui::Frame::new()
                     .fill(pal.panel)
                     .stroke(Stroke::new(1.0, pal.border))
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(width - 24.0);

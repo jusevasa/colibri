@@ -186,12 +186,7 @@ fn entries(cwd: &Path, t: &Target, dirs_only: bool) -> Vec<Item> {
 /// caracteres especiales escapados (+ `/` si es carpeta, para seguir completando dentro).
 pub fn replacement(t: &Target, item: &Item) -> String {
     let mut out = t.typed_dir.clone();
-    for c in item.name.chars() {
-        if " \\'\"$&;()<>|*?[]!#`{}~".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
+    escape_into(&mut out, &item.name);
     match item.kind {
         Kind::Dir => out.push('/'),
         Kind::File => {}
@@ -199,6 +194,44 @@ pub fn replacement(t: &Target, item: &Item) -> String {
         _ => out.push(' '),
     }
     out
+}
+
+fn escape_into(out: &mut String, name: &str) {
+    for c in name.chars() {
+        if " \\'\"$&;()<>|*?[]!#`{}~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+}
+
+/// Tab con la lista abierta (o al abrirla), como en Warp: si las sugerencias que empiezan por
+/// lo escrito (mayúsculas incluidas) comparten algo más, el texto que sustituye a la palabra
+/// con eso añadido. Si solo una empieza por lo escrito, ella entera (`true`: la lista se
+/// cierra, como al elegirla). `None` si no hay nada que añadir: entonces Tab avanza.
+pub fn common_fill(t: &Target, items: &[Item]) -> Option<(String, bool)> {
+    let mut starting = items.iter().filter(|i| i.name.starts_with(&t.prefix));
+    let first = starting.next()?;
+    let mut common = first.name.as_str();
+    let mut alone = true;
+    for item in starting {
+        alone = false;
+        let same = common
+            .char_indices()
+            .zip(item.name.chars())
+            .find(|((_, a), b)| a != b)
+            .map_or(common.len().min(item.name.len()), |((at, _), _)| at);
+        common = &common[..same];
+    }
+    if alone {
+        return Some((replacement(t, first), true));
+    }
+    if common.len() <= t.prefix.len() {
+        return None;
+    }
+    let mut out = t.typed_dir.clone();
+    escape_into(&mut out, common);
+    Some((out, false))
 }
 
 /// Lo que el panel de detalles cuenta de una sugerencia, además de su nombre y su tipo.
@@ -986,5 +1019,42 @@ mod tests {
         let cmd = Item::new("git".into(), Kind::Command);
         assert_eq!(replacement(&target("gi").unwrap(), &cmd), "git ");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_rellena_lo_comun() {
+        let item = |n: &str, k| Item::new(n.into(), k);
+        let t = target("cat src/co").unwrap();
+        // Lo común de las que empiezan por lo escrito, con la carpeta tal como se escribió;
+        // las que solo lo contienen («deco») no cuentan.
+        let items = [
+            item("complete.rs", Kind::File),
+            item("config.rs", Kind::File),
+            item("deco.rs", Kind::File),
+        ];
+        assert_eq!(common_fill(&t, &items), None);
+        let items = [
+            item("complete.rs", Kind::File),
+            item("compose.rs", Kind::File),
+        ];
+        assert_eq!(common_fill(&t, &items), Some(("src/comp".into(), false)));
+        // Mayúsculas distintas no son lo mismo (no se acorta ni cambia lo escrito).
+        let items = [item("Cosa", Kind::Dir), item("Coro", Kind::Dir)];
+        assert_eq!(common_fill(&t, &items), None);
+        // Una sola que empiece por lo escrito: entera, como al elegirla, y se cierra la lista.
+        let items = [item("mi carpeta", Kind::Dir), item("deco", Kind::Dir)];
+        assert_eq!(
+            common_fill(&target("cd mi").unwrap(), &items),
+            Some(("mi\\ carpeta/".into(), true))
+        );
+        // Lo común se escapa igual que un nombre entero.
+        let items = [item("mi car", Kind::Dir), item("mi cas", Kind::Dir)];
+        assert_eq!(
+            common_fill(&target("cd mi").unwrap(), &items),
+            Some(("mi\\ ca".into(), false))
+        );
+        // Nada que añadir: avanza la selección en vez de rellenar.
+        let items = [item("ab", Kind::File), item("ac", Kind::File)];
+        assert_eq!(common_fill(&target("cat a").unwrap(), &items), None);
     }
 }
