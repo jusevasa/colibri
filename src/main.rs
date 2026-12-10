@@ -1754,7 +1754,7 @@ impl App {
                                 .w
                                 .sessions
                                 .get(self.w.active)
-                                .and_then(|s| s.chips_px.last().map(|(r, _)| r.left_bottom()))
+                                .and_then(|s| s.chips_px.last().map(|c| c.area.left_bottom()))
                                 .unwrap_or(Pos2::new(40.0, 80.0));
                             let kind = if what == "dirs" {
                                 session::CHIP_DIR
@@ -3514,16 +3514,20 @@ impl shell::App for App {
                     }
                     // Solo las cajas del prompt en uso son botones; las de arriba son historia.
                     let live = s.at_prompt().then(|| s.chips_px.len().saturating_sub(1));
-                    for (i, (area, parts)) in s.chips_px.iter().enumerate() {
+                    for (i, chip) in s.chips_px.iter().enumerate() {
                         let size = metrics.font.size;
-                        if let Some(hit) =
-                            prompt_chips(ui, &pal, *area, parts, live == Some(i), size)
+                        if chip.past {
+                            past_prompt(ui, &pal, chip, size);
+                        } else if let Some(hit) =
+                            prompt_chips(ui, &pal, chip.area, &chip.parts, live == Some(i), size)
                         {
                             chip_clicked = Some(hit);
                         }
                     }
+                    // (Las líneas grises no son botones: no hace falta repintar sobre ellas.)
                     if let Some(q) = &mut quiet {
-                        q.holes.extend(s.chips_px.iter().map(|(area, _)| *area));
+                        q.holes
+                            .extend(s.chips_px.iter().filter(|c| !c.past).map(|c| c.area));
                     }
                 }
             });
@@ -3607,6 +3611,38 @@ fn claude_ids(s: &Session) -> state::Tab {
         claude_session: seen.as_ref().map(|r| r.session.clone()).unwrap_or_default(),
         claude_job: seen.and_then(|r| r.job).unwrap_or_default(),
         ..Default::default()
+    }
+}
+
+/// Un prompt ya usado, como en Warp: en vez de cajas, una línea gris «carpeta git:(rama)»
+/// con la duración de su comando detrás o, si falló, el código en rojo (`view::past_line`).
+/// A la misma altura que irían las cajas, que suben hacia la línea en blanco de encima.
+fn past_prompt(ui: &egui::Ui, pal: &Palette, chip: &session::ChipArea, font_size: f32) {
+    let (head, tail) = view::past_line(&chip.parts, chip.result, i18n::t());
+    let area = chip.area;
+    let font = FontId::new(
+        font_size.min(area.height() * 0.8),
+        FontFamily::Name("term".into()),
+    );
+    let mid = Pos2::new(area.left() + 2.0, area.center().y - 1.0);
+    let p = ui.painter();
+    // Primero lo de detrás (duración o fallo), que no se recorta; la carpeta, por el inicio.
+    let tail = tail.map(|(text, failed)| {
+        let color = if failed { pal.ansi[1] } else { pal.muted };
+        ui.ctx()
+            .fonts_mut(|f| f.layout_no_wrap(text, font.clone(), color))
+    });
+    let tail_w = tail.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+    let galley = elided(ui.ctx(), &head, &font, pal.muted, area.width() - tail_w);
+    let right = mid.x + galley.size().x;
+    p.galley(
+        Pos2::new(mid.x, mid.y - galley.size().y / 2.0),
+        galley,
+        pal.muted,
+    );
+    if let Some(g) = tail {
+        let at = Pos2::new(right + 8.0, mid.y - g.size().y / 2.0);
+        p.galley(at, g, pal.muted);
     }
 }
 
