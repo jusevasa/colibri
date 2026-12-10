@@ -17,6 +17,10 @@ pub enum Kind {
     CurrentBranch,
     /// Rama de un remoto sin rama local con su nombre (git crea la local al cambiar a ella).
     RemoteBranch,
+    /// Una suborden (`git checkout`), con su descripción (`specs`).
+    Subcommand,
+    /// Una opción (`--amend`), con su descripción (`specs`).
+    Option,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -25,6 +29,8 @@ pub struct Item {
     pub kind: Kind,
     /// Ramas: fecha (unix) y mensaje de su último commit.
     pub commit: Option<(u64, String)>,
+    /// Subórdenes y opciones: qué hacen, en el idioma de la interfaz.
+    pub desc: Option<&'static str>,
 }
 
 impl Item {
@@ -33,6 +39,7 @@ impl Item {
             name,
             kind,
             commit: None,
+            desc: None,
         }
     }
 
@@ -249,6 +256,8 @@ pub enum Detail {
     Builtin,
     /// Dónde está el ejecutable de una orden.
     Path(String),
+    /// Qué hace una suborden o una opción (`specs`).
+    Description(&'static str),
 }
 
 /// El detalle de `item`. Mira el disco (una carpeta, un archivo), así que solo se pide para
@@ -311,6 +320,7 @@ fn detail_in(
                 (!paths.is_empty()).then_some(Detail::Builtin)
             }
         }
+        Kind::Subcommand | Kind::Option => item.desc.map(Detail::Description),
     }
 }
 
@@ -372,6 +382,7 @@ pub fn branch_items(
             name: name.to_string(),
             kind,
             commit: Some((r.time, r.subject.clone())),
+            desc: None,
         });
     }
     // Estable: dentro de cada grupo se conserva el orden por fecha.
@@ -422,6 +433,17 @@ pub fn offer(
     git: &mut GitData,
 ) -> Option<(Target, Vec<Item>)> {
     let t = target(line)?;
+    // Subórdenes y opciones descritas (`specs`), como en Warp. Si nada coincide, lo de
+    // siempre (archivos, ramas).
+    if !t.command
+        && let Some(word) = git_word(line, shell_alias, &mut |name| git.alias(cwd, name))
+    {
+        let whole = t.clone().whole();
+        let items = spec_items(&whole, &word);
+        if !items.is_empty() {
+            return Some((whole, items));
+        }
+    }
     if !t.command {
         match git_arg(line, shell_alias, &mut |name| git.alias(cwd, name)) {
             Some(GitArg::Shell) => return None,
@@ -640,6 +662,89 @@ fn split_words(line: &str) -> Vec<&str> {
     }
     out.push(&line[start..]);
     out
+}
+
+/// Qué es la palabra que se escribe en una orden de git, si `specs` la describe.
+#[derive(Clone, PartialEq, Debug)]
+pub enum GitWord {
+    /// La suborden (`git ch`).
+    Sub,
+    /// Una opción (empieza por `-`) de esta suborden, ya sin alias.
+    Opt(String),
+}
+
+/// Si la última palabra de `line` es la suborden de git o una opción de una suborden que
+/// `specs` describe, siguiendo los alias del shell (`gco -`) y los de git (`git co -`).
+pub fn git_word(
+    line: &str,
+    shell_alias: &dyn Fn(&str) -> Option<String>,
+    git_alias: &mut dyn FnMut(&str) -> Option<String>,
+) -> Option<GitWord> {
+    let expanded = expand_alias(last_command(line), shell_alias);
+    let mut words = split_words(&expanded);
+    let current = words.pop()?;
+    let mut it = words.into_iter();
+    if it.next()? != "git" {
+        return None;
+    }
+    let mut sub = None;
+    let mut rest = Vec::new();
+    while let Some(w) = it.next() {
+        if sub.is_some() {
+            rest.push(w);
+        } else if w == "-C" || w == "-c" {
+            it.next();
+        } else if !w.starts_with('-') {
+            sub = Some(w);
+        }
+    }
+    let Some(sub) = sub else {
+        // Las opciones generales de git no se describen.
+        return (!current.starts_with('-')).then_some(GitWord::Sub);
+    };
+    if !current.starts_with('-') || rest.contains(&"--") {
+        return None;
+    }
+    let name = match crate::specs::git_sub(sub) {
+        Some(_) => sub.to_string(),
+        None => {
+            let value = git_alias(sub)?;
+            let first = value.split_whitespace().next()?;
+            if first.starts_with('!') {
+                return None;
+            }
+            first.to_string()
+        }
+    };
+    crate::specs::git_sub(&name).map(|_| GitWord::Opt(name))
+}
+
+/// Subórdenes u opciones de git que empiezan por lo escrito, en el orden de `specs` (las
+/// más usadas primero), con su descripción.
+pub fn spec_items(t: &Target, word: &GitWord) -> Vec<Item> {
+    let described = |name: &str, kind, desc| Item {
+        name: name.to_string(),
+        kind,
+        commit: None,
+        desc: Some(crate::specs::desc(desc)),
+    };
+    match word {
+        GitWord::Sub => crate::specs::GIT
+            .iter()
+            .filter(|s| s.name.starts_with(&t.prefix))
+            .map(|s| described(s.name, Kind::Subcommand, s.desc))
+            .collect(),
+        GitWord::Opt(sub) => crate::specs::git_sub(sub)
+            .map(|s| {
+                s.options
+                    .iter()
+                    .flat_map(|o| o.names.iter().map(move |n| (*n, o.desc)))
+                    .filter(|(n, _)| n.starts_with(&t.prefix))
+                    .map(|(n, d)| described(n, Kind::Option, d))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 /// Subórdenes de git que reciben ramas (o que deciden qué recibe su argumento).
@@ -909,6 +1014,7 @@ mod tests {
             name: "fix(ui)".into(),
             kind: Kind::Branch,
             commit: None,
+            desc: None,
         };
         assert_eq!(replacement(&t, &item), "fix\\(ui\\) ");
     }
@@ -967,6 +1073,7 @@ mod tests {
             name: "x".into(),
             kind: Kind::Branch,
             commit: Some((5, "m".into())),
+            desc: None,
         };
         assert_eq!(
             detail(&dir, &t, &rama, &al, &pa),
@@ -1076,6 +1183,62 @@ mod tests {
         let cmd = Item::new("git".into(), Kind::Command);
         assert_eq!(replacement(&target("gi").unwrap(), &cmd), "git ");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subordenes_y_opciones_de_git() {
+        let no = |_: &str| None;
+        let word = |line: &str| git_word(line, &no, &mut |_: &str| None);
+        assert_eq!(word("git ch"), Some(GitWord::Sub));
+        assert_eq!(word("git "), Some(GitWord::Sub));
+        assert_eq!(word("git -C x sta"), Some(GitWord::Sub));
+        assert_eq!(word("git commit --am"), Some(GitWord::Opt("commit".into())));
+        // Siguiendo los alias del shell y los de git.
+        let shell = |n: &str| (n == "gco").then(|| "git checkout".to_string());
+        assert_eq!(
+            git_word("gco -", &shell, &mut |_: &str| None),
+            Some(GitWord::Opt("checkout".into()))
+        );
+        let mut co = |n: &str| (n == "co").then(|| "checkout -q".to_string());
+        assert_eq!(
+            git_word("git co -b", &no, &mut co),
+            Some(GitWord::Opt("checkout".into()))
+        );
+        // Ni argumentos, ni opciones generales, ni tras `--`, ni otras órdenes.
+        assert_eq!(word("git commit x"), None);
+        assert_eq!(word("git -"), None);
+        assert_eq!(word("git add -- -x"), None);
+        assert_eq!(word("ls -"), None);
+        assert_eq!(word("git nada -"), None);
+
+        // Lo que se ofrece: las que empiezan por lo escrito, con su descripción.
+        let items = |line: &str| {
+            let t = target(line).unwrap().whole();
+            let w = word(line).unwrap();
+            spec_items(&t, &w)
+        };
+        let subs = items("git ch");
+        assert_eq!(
+            subs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["checkout", "cherry-pick"]
+        );
+        assert!(
+            subs.iter()
+                .all(|i| i.kind == Kind::Subcommand && i.desc.is_some())
+        );
+        let opts = items("git commit --am");
+        assert_eq!(opts.len(), 1);
+        assert_eq!(
+            (opts[0].name.as_str(), opts[0].kind),
+            ("--amend", Kind::Option)
+        );
+        let all = items("git branch -");
+        assert!(all.iter().any(|i| i.name == "-D"));
+        assert!(all.iter().any(|i| i.name == "--delete"));
+        assert_eq!(
+            replacement(&target("git ch").unwrap(), &subs[0]),
+            "checkout "
+        );
     }
 
     #[test]
