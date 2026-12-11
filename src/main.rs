@@ -1643,6 +1643,14 @@ impl App {
             self.diff_notice(tab, i18n::t().chrome.diff_conflict_notice.to_string(), 4);
             return;
         }
+        // Con cambios sin guardar se prepararía lo del disco, no lo que se ve.
+        if self
+            .diff_ref()
+            .is_some_and(|st| st.unsaved_at(&d.root, &op.path))
+        {
+            self.diff_notice(tab, i18n::t().chrome.diff_save_first.to_string(), 4);
+            return;
+        }
         let slot: DiffOp = Default::default();
         self.w.diff_op = Some((tab, slot.clone()));
         std::thread::spawn(move || {
@@ -1776,9 +1784,10 @@ impl App {
                         // Las anclas se toman con el diff viejo, con el que se construyeron
                         // las filas: la misma línea elegida y la misma vista en pantalla.
                         let old = self.w.diff_shown.take().map(|(_, _, old)| old);
+                        let seen = self.w.diff_watch.seen();
                         let d = match self.diff_state() {
                             Some(st) => {
-                                let d = st.merge(d);
+                                let d = st.merge(d, seen);
                                 st.replace(old.as_deref(), &d);
                                 d
                             }

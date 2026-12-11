@@ -10,7 +10,7 @@ use crate::highlight::Span;
 use crate::i18n;
 use egui::{Align2, Color32, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,9 +50,68 @@ pub enum Row {
 /// último diff que llegó sin cambios sin guardar). Mientras haya cambios sin guardar, los
 /// diffs nuevos no sustituyen este archivo: se ve `file`, con las líneas del `Buffer`.
 struct Edit {
-    root: std::path::PathBuf,
+    root: PathBuf,
     buf: Buffer,
     file: File,
+    /// Tras guardar, hasta que llega un diff pedido después: el mapa de líneas con el disco
+    /// de antes de guardar, que es el de `file` (`save` reinicia el del `Buffer`).
+    hold: Option<Hold>,
+}
+
+/// El mapa con el disco anterior a un guardado: `to[m - 1]` es la línea de antes de la que
+/// viene la línea m del disco guardado, y `from` al revés. `launched`: `diff::launched()` al
+/// guardar; un diff de una consulta posterior ya enseña lo guardado.
+struct Hold {
+    to: Vec<Option<u32>>,
+    from: Vec<Option<u32>>,
+    launched: u64,
+}
+
+impl Edit {
+    /// Línea del `Buffer` de la línea `n` del disco con que se hizo `file`.
+    fn line_of(&self, n: u32) -> Option<usize> {
+        match &self.hold {
+            None => self.buf.from_disk(n),
+            Some(h) => {
+                let m = h
+                    .from
+                    .get((n as usize).checked_sub(1)?)
+                    .copied()
+                    .flatten()?;
+                self.buf.from_disk(m)
+            }
+        }
+    }
+
+    /// Línea del disco con que se hizo `file` de la que viene la línea `b` del `Buffer`.
+    fn disk_of(&self, b: usize) -> Option<u32> {
+        let m = self.buf.to_disk(b)?;
+        match &self.hold {
+            None => Some(m),
+            Some(h) => h.to.get((m as usize).checked_sub(1)?).copied().flatten(),
+        }
+    }
+
+    /// Guarda y, si escribió, anota el mapa de antes (ver `Hold`).
+    fn save(&mut self, force: bool) -> Result<(), SaveError> {
+        let to: Vec<Option<u32>> = (0..self.buf.lines().len())
+            .map(|b| self.disk_of(b))
+            .collect();
+        self.buf.save(force)?;
+        let max = to.iter().flatten().max().copied().unwrap_or(0) as usize;
+        let mut from = vec![None; max];
+        for (b, o) in to.iter().enumerate() {
+            if let Some(o) = o {
+                from[*o as usize - 1] = Some(b as u32 + 1);
+            }
+        }
+        self.hold = Some(Hold {
+            to,
+            from,
+            launched: diff::launched(),
+        });
+        Ok(())
+    }
 }
 
 /// Lo que se puede hacer con el texto en edición (las teclas, ya traducidas).
@@ -66,11 +125,22 @@ pub enum EditOp {
     Right,
     Home,
     End,
-    /// A la línea editable de arriba o de abajo, con la misma columna.
+    /// Enter: parte la línea; la nueva lleva la sangría de la partida (si se parte después
+    /// de ella).
+    Newline,
+    /// A la línea editable de arriba o de abajo, con la columna de partida (`State::goal`).
     Up,
     Down,
     Undo,
     Redo,
+}
+
+/// Espacios y tabuladores al principio de `text`.
+fn leading_indent(text: &str) -> &str {
+    let end = text
+        .find(|c: char| c != ' ' && c != '\t')
+        .unwrap_or(text.len());
+    &text[..end]
 }
 
 /// Se puede editar el archivo: ni binario, ni grande, ni sin leer, ni pesado, ni en conflicto,
@@ -119,11 +189,15 @@ pub struct State {
     /// parte, se desplazó fuera de la vista, la pestaña pasó al fondo): el próximo `c` lo
     /// abre con esto.
     draft: String,
-    /// Archivos en edición (por ruta): siguen aquí al salir de la edición con cambios sin
-    /// guardar y al pasar la pestaña al fondo (`park`/`shed` no los sueltan).
-    edits: HashMap<String, Edit>,
-    /// Archivo con el cursor; `None` = el panel no está editando (las teclas son las suyas).
-    editing: Option<String>,
+    /// Archivos en edición, por ruta absoluta (la pestaña puede cambiar de carpeta y de repo
+    /// con cambios sin guardar en el anterior): siguen aquí al salir de la edición con
+    /// cambios sin guardar y al pasar la pestaña al fondo (`park`/`shed` no los sueltan).
+    edits: HashMap<PathBuf, Edit>,
+    /// Archivo con el cursor (ruta absoluta); `None` = el panel no está editando (las teclas
+    /// son las suyas).
+    editing: Option<PathBuf>,
+    /// Columna a la que vuelven ↑↓ (la de la primera de una serie); otra tecla la olvida.
+    goal: Option<usize>,
     /// Texto a medio componer (método de entrada, tecla muerta) y la pasada en que llegó.
     preedit: String,
     preedit_frame: u64,
@@ -332,7 +406,7 @@ impl State {
                 continue;
             }
             if let Some(e) = self.edit_of(diff, i) {
-                self.build_edited(f, i, &e.buf, &mut rows);
+                self.build_edited(f, i, e, &mut rows);
                 continue;
             }
             for (h, hunk) in f.hunks.iter().enumerate() {
@@ -360,12 +434,12 @@ impl State {
     /// Filas de un archivo en edición: las del diff, con las líneas nuevas que se unieron a
     /// otra fuera y las escritas en el panel (`Row::Written`) tras su vecina. Un tramo sin
     /// cambios con algo editado dentro se ve abierto (si no, el cursor se perdería en él).
-    fn build_edited(&self, f: &File, i: usize, buf: &Buffer, rows: &mut Vec<Row>) {
-        let len = buf.lines().len();
-        let new_at = |b: usize| b < len && buf.to_disk(b).is_none();
+    fn build_edited(&self, f: &File, i: usize, e: &Edit, rows: &mut Vec<Row>) {
+        let len = e.buf.lines().len();
+        let new_at = |b: usize| b < len && e.disk_of(b).is_none();
         // La fila de la línea `n` del disco, si sigue en el Buffer, y tras ella las escritas.
         let push = |rows: &mut Vec<Row>, n: u32, row: Row| {
-            let Some(b) = buf.from_disk(n) else {
+            let Some(b) = e.line_of(n) else {
                 return;
             };
             // Escritas antes de la primera línea del archivo: no tienen vecina de arriba.
@@ -382,9 +456,9 @@ impl State {
         for (h, hunk) in f.hunks.iter().enumerate() {
             if let Some((from, to)) = gap_range(f, h) {
                 let touched = || {
-                    (from..to).any(|n| match buf.from_disk(n) {
+                    (from..to).any(|n| match e.line_of(n) {
                         None => true,
-                        Some(b) => buf.touched(b) || new_at(b + 1) || (b > 0 && new_at(b - 1)),
+                        Some(b) => e.buf.touched(b) || new_at(b + 1) || (b > 0 && new_at(b - 1)),
                     })
                 };
                 if self.opened.contains(&(f.path.clone(), span(hunk).0)) || touched() {
@@ -413,10 +487,10 @@ impl State {
         }
     }
 
-    /// La edición del archivo `i` de `diff`, si la hay (de la misma carpeta).
+    /// La edición del archivo `i` de `diff`, si la hay.
     fn edit_of(&self, diff: &Diff, i: usize) -> Option<&Edit> {
         let f = diff.files.get(i)?;
-        self.edits.get(&f.path).filter(|e| e.root == diff.root)
+        self.edits.get(&diff.root.join(&f.path))
     }
 
     /// Línea del `Buffer` que enseña la fila, si el archivo está en edición y es del lado
@@ -425,10 +499,10 @@ impl State {
         let e = self.edit_of(diff, row_file(row))?;
         match row {
             Row::Written { line, .. } => Some(line),
-            Row::Shown { new, .. } => e.buf.from_disk(new),
+            Row::Shown { new, .. } => e.line_of(new),
             Row::Line { file, hunk, line } => {
                 let l = &diff.files[file].hunks[hunk].lines[line];
-                e.buf.from_disk(l.new.filter(|_| l.kind != Kind::Removed)?)
+                e.line_of(l.new.filter(|_| l.kind != Kind::Removed)?)
             }
             _ => None,
         }
@@ -450,12 +524,12 @@ impl State {
             }
     }
 
-    /// La fila lleva la marca de «editada»: escrita en el panel o con su texto cambiado.
+    /// La fila lleva la marca de «editada»: escrita en el panel o con su texto cambiado
+    /// (respecto del disco al abrir o al guardar).
     #[cfg(test)]
     pub fn marked(&self, diff: &Diff, row: Row) -> bool {
         match row {
-            Row::Written { .. } => true,
-            Row::Line { .. } | Row::Shown { .. } => self
+            Row::Written { .. } | Row::Line { .. } | Row::Shown { .. } => self
                 .buf_line(diff, row)
                 .zip(self.edit_of(diff, row_file(row)))
                 .is_some_and(|(b, e)| e.buf.touched(b)),
@@ -485,7 +559,15 @@ impl State {
         self.edit_of(diff, i).is_some_and(|e| e.buf.dirty())
     }
 
-    /// Rutas con cambios sin guardar.
+    /// El archivo `path` de la carpeta `root` tiene cambios sin guardar (`s` no lo prepara:
+    /// prepararía lo del disco, no lo que se ve).
+    pub fn unsaved_at(&self, root: &Path, path: &str) -> bool {
+        self.edits
+            .get(&root.join(path))
+            .is_some_and(|e| e.buf.dirty())
+    }
+
+    /// Rutas absolutas con cambios sin guardar, de cualquier carpeta.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "las preguntas antes de cerrar o salir (tarea 3)")
@@ -495,7 +577,7 @@ impl State {
             .edits
             .iter()
             .filter(|(_, e)| e.buf.dirty())
-            .map(|(p, _)| p.clone())
+            .map(|(p, _)| p.display().to_string())
             .collect();
         v.sort();
         v
@@ -506,11 +588,25 @@ impl State {
         self.editing.is_some()
     }
 
+    /// Se dejó de ver la carpeta del archivo con el cursor (la pestaña cambió de carpeta):
+    /// deja de editar, sin soltar nada. Si no, lo escrito iría a un archivo que no se ve.
+    pub fn check_root(&mut self, diff: &Diff) {
+        if let Some(path) = &self.editing
+            && self.edits.get(path).is_none_or(|e| e.root != diff.root)
+        {
+            self.editing = None;
+            self.preedit.clear();
+            self.goal = None;
+        }
+    }
+
     /// `e` o doble clic: edita la fila elegida, con el cursor en `col` (o al final de la
     /// línea). Falso si la fila no se puede editar o el archivo no se puede abrir (no es
     /// UTF-8, pasa de `BIG_LINES` líneas…).
     pub fn start_edit(&mut self, diff: &Diff, col: Option<usize>) -> bool {
         self.mark = None;
+        self.goal = None;
+        self.check_root(diff);
         let sel = self.sel;
         let Some(&row) = self.rows(diff).get(sel) else {
             return false;
@@ -519,19 +615,21 @@ impl State {
             return false;
         }
         let f = &diff.files[row_file(row)];
+        let path = diff.root.join(&f.path);
         if self.edit_of(diff, row_file(row)).is_none() {
-            let Ok(buf) = Buffer::open(&diff.root.join(&f.path)) else {
+            let Ok(buf) = Buffer::open(&path) else {
                 return false;
             };
             if buf.lines().len() > diff::BIG_LINES {
                 return false;
             }
             self.edits.insert(
-                f.path.clone(),
+                path.clone(),
                 Edit {
                     root: diff.root.clone(),
                     buf,
                     file: f.clone(),
+                    hold: None,
                 },
             );
             // Sus filas salen ahora del Buffer (son las mismas salvo que el disco cambiara
@@ -544,7 +642,6 @@ impl State {
                 self.restore(diff, a);
             }
         }
-        let path = f.path.clone();
         let sel = self.sel;
         let Some(&row) = self.rows(diff).get(sel) else {
             return false;
@@ -563,12 +660,16 @@ impl State {
         true
     }
 
-    /// Esc: deja de editar (los cambios siguen sin guardar). Un archivo sin cambios suelta
-    /// su copia.
+    /// Esc: deja de editar (los cambios siguen sin guardar). Un archivo sin cambios (y sin
+    /// un guardado esperando su diff) suelta su copia.
     pub fn stop_edit(&mut self) {
         self.preedit.clear();
+        self.goal = None;
         if let Some(path) = self.editing.take()
-            && self.edits.get(&path).is_some_and(|e| !e.buf.dirty())
+            && self
+                .edits
+                .get(&path)
+                .is_some_and(|e| !e.buf.dirty() && e.hold.is_none())
         {
             self.edits.remove(&path);
             self.valid = false;
@@ -577,6 +678,7 @@ impl State {
 
     /// Una tecla de edición sobre el archivo con el cursor. La elegida sigue al cursor.
     pub fn edit(&mut self, diff: &Diff, op: EditOp) {
+        self.check_root(diff);
         let Some(path) = self.editing.clone() else {
             return;
         };
@@ -588,12 +690,24 @@ impl State {
             self.vertical(diff, &path, op == EditOp::Down);
             return;
         }
+        self.goal = None;
         let Some(e) = self.edits.get_mut(&path) else {
             return;
         };
         let b = &mut e.buf;
         match op {
             EditOp::Insert(t) => b.insert(&t),
+            EditOp::Newline => {
+                let c = b.cursor();
+                let text = b.lines().get(c.line).map_or("", String::as_str);
+                let indent = leading_indent(text);
+                if c.col >= indent.chars().count() {
+                    let s = format!("\n{indent}");
+                    b.insert(&s);
+                } else {
+                    b.insert("\n");
+                }
+            }
             EditOp::Backspace => b.backspace(),
             EditOp::Delete => b.delete(),
             EditOp::Left => b.left(),
@@ -612,8 +726,9 @@ impl State {
         self.follow_cursor(diff, &path);
     }
 
-    /// ↑↓: a la fila editable anterior o siguiente del mismo archivo, con la misma columna.
-    fn vertical(&mut self, diff: &Diff, path: &str, down: bool) {
+    /// ↑↓: a la fila editable anterior o siguiente del mismo archivo, con la columna en que
+    /// empezó la serie de ↑↓ (una línea corta no la pierde).
+    fn vertical(&mut self, diff: &Diff, path: &Path, down: bool) {
         let Some(k) = self.cursor_row(diff, path) else {
             return;
         };
@@ -633,7 +748,7 @@ impl State {
             }
             if let Some(line) = self.buf_line(diff, row) {
                 if let Some(e) = self.edits.get_mut(path) {
-                    let col = e.buf.cursor().col;
+                    let col = *self.goal.get_or_insert(e.buf.cursor().col);
                     e.buf.set_cursor(Cursor { line, col });
                 }
                 self.sel = j;
@@ -646,9 +761,12 @@ impl State {
     }
 
     /// Fila (en las filas al día) de la línea del cursor del archivo `path`.
-    fn cursor_row(&mut self, diff: &Diff, path: &str) -> Option<usize> {
+    fn cursor_row(&mut self, diff: &Diff, path: &Path) -> Option<usize> {
         let line = self.edits.get(path)?.buf.cursor().line;
-        let fi = diff.files.iter().position(|f| f.path == path)?;
+        let fi = diff
+            .files
+            .iter()
+            .position(|f| diff.root.join(&f.path) == path)?;
         self.rows(diff);
         (0..self.rows.len()).find(|&k| {
             row_file(self.rows[k]) == fi && self.buf_line(diff, self.rows[k]) == Some(line)
@@ -656,7 +774,7 @@ impl State {
     }
 
     /// La elegida pasa a la fila del cursor y la vista la sigue.
-    fn follow_cursor(&mut self, diff: &Diff, path: &str) {
+    fn follow_cursor(&mut self, diff: &Diff, path: &Path) {
         if let Some(k) = self.cursor_row(diff, path) {
             self.sel = k;
             self.follow = true;
@@ -667,13 +785,18 @@ impl State {
     /// Clic sobre una fila mientras se edita: si es editable y del mismo archivo, el cursor
     /// va ahí (columna `col`). Falso si no (quien llama deja de editar).
     pub fn click_edit(&mut self, diff: &Diff, k: usize, col: usize) -> bool {
+        self.check_root(diff);
         let Some(path) = self.editing.clone() else {
             return false;
         };
         let Some(&row) = self.rows(diff).get(k) else {
             return false;
         };
-        if diff.files.get(row_file(row)).is_none_or(|f| f.path != path) {
+        if diff
+            .files
+            .get(row_file(row))
+            .is_none_or(|f| diff.root.join(&f.path) != path)
+        {
             return false;
         }
         let Some(line) = self.buf_line(diff, row) else {
@@ -683,57 +806,73 @@ impl State {
             e.buf.set_cursor(Cursor { line, col });
         }
         self.mark = None;
+        self.goal = None;
         self.sel = k;
         self.preedit.clear();
         true
     }
 
     /// El diff que se verá: `new`, salvo los archivos con cambios sin guardar, que se quedan
-    /// como estaban (sus filas siguen saliendo del `Buffer`). Los archivos en edición sin
-    /// cambios toman el diff nuevo y, si el disco cambió, vuelven a leerse; si ya no salen en
-    /// el diff o no se pueden leer, dejan de editarse.
-    pub fn merge(&mut self, new: Arc<Diff>) -> Arc<Diff> {
+    /// como estaban (sus filas siguen saliendo del `Buffer`), y los recién guardados hasta
+    /// que llega un diff de una consulta posterior al guardado (`seen`: la consulta que dio
+    /// `new`). Los archivos en edición sin cambios toman el diff nuevo y, si el disco cambió,
+    /// vuelven a leerse; si ya no salen en el diff o no se pueden leer, dejan de editarse.
+    /// Si `new` es de otra carpeta, se deja de editar (`check_root`) y las ediciones de la
+    /// otra esperan, sin tocarse.
+    pub fn merge(&mut self, new: Arc<Diff>, seen: u64) -> Arc<Diff> {
+        self.check_root(&new);
         if self.edits.is_empty() {
             return new;
         }
         let mut out: Option<Diff> = None;
         let mut gone = Vec::new();
-        for (path, e) in self.edits.iter_mut() {
+        for (key, e) in self.edits.iter_mut() {
             if e.root != new.root {
                 continue;
             }
-            if e.buf.dirty() {
+            let path = e.file.path.clone();
+            let fresh = new.files.iter().find(|f| f.path == path);
+            // Llegó lo guardado: el diff ya es el del disco guardado, como el mapa del Buffer.
+            if e.hold.as_ref().is_some_and(|h| seen > h.launched)
+                && (fresh.is_some() || !e.buf.dirty())
+            {
+                e.hold = None;
+                if let Some(f) = fresh {
+                    e.file = f.clone();
+                }
+            }
+            if e.buf.dirty() || e.hold.is_some() {
                 let files = &mut out.get_or_insert_with(|| (*new).clone()).files;
-                match files.iter().position(|f| f.path == *path) {
+                match files.iter().position(|f| f.path == path) {
                     Some(k) => files[k] = e.file.clone(),
                     None => {
                         let at = files
                             .iter()
-                            .position(|f| f.path > *path)
+                            .position(|f| f.path > path)
                             .unwrap_or(files.len());
                         files.insert(at, e.file.clone());
                     }
                 }
                 continue;
             }
-            match new.files.iter().find(|f| f.path == *path) {
+            match fresh {
                 Some(f) if editable_file(f) => {
                     e.file = f.clone();
-                    match Buffer::open(&new.root.join(path)) {
+                    match Buffer::open(key) {
                         Ok(mut fresh) if fresh.lines() != e.buf.lines() => {
                             fresh.set_cursor(e.buf.cursor());
                             e.buf = fresh;
                         }
                         Ok(_) => {}
-                        Err(_) => gone.push(path.clone()),
+                        Err(_) => gone.push(key.clone()),
                     }
                 }
-                _ => gone.push(path.clone()),
+                _ => gone.push(key.clone()),
             }
         }
-        for path in gone {
-            self.edits.remove(&path);
-            if self.editing.as_ref() == Some(&path) {
+        for key in gone {
+            self.edits.remove(&key);
+            if self.editing.as_ref() == Some(&key) {
                 self.editing = None;
                 self.preedit.clear();
             }
@@ -742,8 +881,10 @@ impl State {
     }
 
     /// ⌘S: guarda el archivo con el cursor o, sin edición, el de la fila elegida si tiene
-    /// cambios. `Ok(Some(ruta))` si escribió, `Ok(None)` si no había nada que guardar.
+    /// cambios. `Ok(Some(ruta absoluta))` si escribió, `Ok(None)` si no había nada que
+    /// guardar; el error lleva la ruta absoluta.
     pub fn save_current(&mut self, diff: &Diff) -> Result<Option<String>, (String, SaveError)> {
+        self.check_root(diff);
         let path = match &self.editing {
             Some(p) => p.clone(),
             None => {
@@ -752,46 +893,59 @@ impl State {
                     return Ok(None);
                 };
                 match self.edit_of(diff, row_file(row)) {
-                    Some(_) => diff.files[row_file(row)].path.clone(),
+                    Some(_) => diff.root.join(&diff.files[row_file(row)].path),
                     None => return Ok(None),
                 }
             }
         };
-        let Some(e) = self.edits.get_mut(&path) else {
-            return Ok(None);
-        };
-        if !e.buf.dirty() {
-            return Ok(None);
+        let shown = path.display().to_string();
+        match self.save_file(&path, false) {
+            Ok(true) => Ok(Some(shown)),
+            Ok(false) => Ok(None),
+            Err(err) => Err((shown, err)),
         }
-        e.buf.save(false).map_err(|err| (path.clone(), err))?;
-        self.saved(&path);
-        Ok(Some(path))
     }
 
-    /// Tras guardar `path`: sin cursor en él, suelta su copia; las marcas cambian.
-    fn saved(&mut self, path: &str) {
+    /// Guarda el archivo `path` (absoluta) si tiene cambios sin guardar (con `force`, aunque
+    /// haya cambiado fuera). `Ok(false)`: nada que guardar.
+    pub fn save_file(&mut self, path: &Path, force: bool) -> Result<bool, SaveError> {
+        let Some(e) = self.edits.get_mut(path) else {
+            return Ok(false);
+        };
+        if !e.buf.dirty() {
+            return Ok(false);
+        }
+        e.save(force)?;
+        self.saved(path);
+        Ok(true)
+    }
+
+    /// Tras guardar `path`: sin cursor en él, suelta su copia (su diff ya no se congela); las
+    /// marcas cambian.
+    fn saved(&mut self, path: &Path) {
         if self.editing.as_deref() != Some(path) {
             self.edits.remove(path);
         }
         self.valid = false;
     }
 
-    /// Guarda todos los archivos con cambios sin guardar de la carpeta `root` (con `force`,
-    /// aunque hayan cambiado fuera). Devuelve los que no se pudieron guardar y por qué.
+    /// Guarda todos los archivos con cambios sin guardar, de cualquier carpeta (con `force`,
+    /// aunque hayan cambiado fuera). Devuelve los que no se pudieron guardar (ruta absoluta)
+    /// y por qué.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "las preguntas antes de cerrar o salir (tarea 3)")
     )]
-    pub fn save_all(&mut self, root: &Path, force: bool) -> Vec<(String, SaveError)> {
+    pub fn save_all(&mut self, force: bool) -> Vec<(String, SaveError)> {
         let mut errors = Vec::new();
         let mut done = Vec::new();
         for (path, e) in self.edits.iter_mut() {
-            if e.root != root || !e.buf.dirty() {
+            if !e.buf.dirty() {
                 continue;
             }
-            match e.buf.save(force) {
+            match e.save(force) {
                 Ok(()) => done.push(path.clone()),
-                Err(err) => errors.push((path.clone(), err)),
+                Err(err) => errors.push((path.display().to_string(), err)),
             }
         }
         for path in done {
@@ -801,7 +955,7 @@ impl State {
         errors
     }
 
-    /// Tira todos los cambios sin guardar y deja de editar.
+    /// Tira todos los cambios sin guardar, de cualquier carpeta, y deja de editar.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "las preguntas antes de cerrar o salir (tarea 3)")
@@ -809,6 +963,7 @@ impl State {
     pub fn discard_all(&mut self) {
         self.edits.clear();
         self.editing = None;
+        self.goal = None;
         self.preedit.clear();
         self.valid = false;
     }
@@ -1413,7 +1568,8 @@ fn edit_keys(ui: &egui::Ui, state: &mut State, d: &Diff) -> Action {
                         used[k] = true;
                         None
                     }
-                    Key::Enter => Some(EditOp::Insert("\n".into())),
+                    Key::Enter => Some(EditOp::Newline),
+                    Key::Tab if !cmd => Some(EditOp::Insert("\t".into())),
                     Key::Backspace => Some(EditOp::Backspace),
                     Key::Delete => Some(EditOp::Delete),
                     Key::ArrowLeft if cmd => Some(EditOp::Home),
@@ -1518,6 +1674,9 @@ pub fn show(
         }
     });
     state.caret = None;
+    if let Some(d) = diff {
+        state.check_root(d);
+    }
     let key_action = match diff {
         Some(d) if active && state.editing() => edit_keys(ui, state, d),
         _ if active => keys(ui, state, diff),
@@ -1539,7 +1698,7 @@ pub fn show(
     );
     let (foot_text, foot_color) = match notice {
         Some(n) => (n, pal.fg),
-        None if state.editing() => (t.diff_edit_keys, pal.muted),
+        None if active && state.editing() => (t.diff_edit_keys, pal.muted),
         None => (t.diff_keys, pal.muted),
     };
     let foot_font = FontId::proportional(11.0);
@@ -1936,6 +2095,12 @@ fn col_at(text: &str, x: f32, cw: f32) -> usize {
     text.chars().count()
 }
 
+/// Cuánto desplazar a la izquierda la fila del cursor para que el cursor, a `caret` puntos
+/// del inicio del texto, quede dentro de `width` con `margin` de holgura a la derecha.
+fn scroll_x(caret: f32, width: f32, margin: f32) -> f32 {
+    (caret + margin - width).max(0.0)
+}
+
 /// Lo que se pinta en una fila de línea.
 struct LineLook<'a> {
     num: Option<u32>,
@@ -2027,16 +2192,32 @@ fn draw_row(
                 c,
             );
         }
+        // La fila del cursor se desplaza a la izquierda lo justo para que el cursor (y lo
+        // que se compone) se vea, sin «…»; las demás se cortan con «…» como siempre.
+        let head_w = caret.map(|col| {
+            let head: String = text.chars().take(col).collect();
+            text_width(ui, &head, font)
+        });
+        let shift = head_w.map_or(0.0, |w| {
+            scroll_x(w + text_width(ui, &preedit, font), text_w, 2.0 * cw)
+        });
         let mut job = colored(text, spans, font, pal);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(text_w.max(1.0));
+        if caret.is_none() {
+            job.wrap = egui::text::TextWrapping::truncate_at_width(text_w.max(1.0));
+        }
         let g = ui.ctx().fonts_mut(|f| f.layout_job(job));
         let h = g.size().y.max(font.size);
-        p.galley(Pos2::new(text_x, cy - g.size().y / 2.0), g, pal.fg);
+        let clip = Rect::from_min_max(
+            Pos2::new(text_x - 2.0, rect.top()),
+            Pos2::new(text_x + text_w + 2.0, rect.bottom()),
+        )
+        .intersect(p.clip_rect());
+        let p = p.with_clip_rect(clip);
+        p.galley(Pos2::new(text_x - shift, cy - g.size().y / 2.0), g, pal.fg);
         // El cursor de edición: lo que se compone, subrayado, y la barra detrás (sin
-        // parpadeo: no pide cuadros). Más allá del ancho visible, se queda en el borde.
-        if let Some(col) = caret {
-            let head: String = text.chars().take(col).collect();
-            let x = (text_x + text_width(ui, &head, font)).min(text_x + text_w);
+        // parpadeo: no pide cuadros).
+        if let Some(w) = head_w {
+            let x = text_x + w - shift;
             let top = cy - h / 2.0;
             let mut cx = x;
             if !preedit.is_empty() {
@@ -2069,8 +2250,8 @@ fn draw_row(
     let caret_at = |b: usize| -> Option<usize> {
         let e = edit?;
         let c = e.buf.cursor();
-        (active && state.editing.as_ref() == Some(&d.files[row_file(row)].path) && c.line == b)
-            .then_some(c.col)
+        let here = d.root.join(&d.files[row_file(row)].path);
+        (active && state.editing.as_deref() == Some(here.as_path()) && c.line == b).then_some(c.col)
     };
     match row {
         Row::File(i) => {
@@ -2214,12 +2395,14 @@ fn draw_row(
                 .cloned()
                 .unwrap_or_default();
             let caret = caret_at(b);
+            // Tras guardar, hasta que llega el diff, las escritas ya están en el disco.
+            let marked = edit.is_some_and(|e| e.buf.touched(b));
             line(LineLook {
                 num: Some(b as u32 + 1),
                 sign: "",
                 text: &text,
                 color: None,
-                marked: true,
+                marked,
                 staged: false,
                 spans: &[],
                 caret,
@@ -3264,7 +3447,7 @@ mod tests {
         assert_eq!(s.row_text(&d, r[6]).as_deref(), Some("l7"));
         // La elegida sigue al cursor.
         assert_eq!(s.sel, 5);
-        assert_eq!(s.unsaved(), vec!["a.rs".to_string()]);
+        assert_eq!(s.unsaved(), vec![dir.join("a.rs").display().to_string()]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3288,7 +3471,7 @@ mod tests {
                 file("b.rs", vec![bloque(12)]),
             ],
         );
-        let m = s.merge(Arc::new(d2.clone()));
+        let m = s.merge(Arc::new(d2.clone()), 0);
         s.replace(Some(&d1), &m);
         // La elegida sigue en la línea del cursor, no en la quitada de antes.
         assert_eq!(s.sel, 4);
@@ -3305,7 +3488,7 @@ mod tests {
         assert_eq!(s.row_text(&m, r[r.len() - 3]).as_deref(), Some("l13"));
         // Sin cambios sin guardar, el diff nuevo entra tal cual.
         s.discard_all();
-        let m = s.merge(Arc::new(d2.clone()));
+        let m = s.merge(Arc::new(d2.clone()), 0);
         assert_eq!(*m, d2);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -3321,7 +3504,7 @@ mod tests {
         s.edit(&d, EditOp::Insert("x".into()));
         s.park(&d);
         s.shed();
-        assert_eq!(s.unsaved(), vec!["a.rs".to_string()]);
+        assert_eq!(s.unsaved(), vec![dir.join("a.rs").display().to_string()]);
         s.replace(None, &d);
         let r = s.rows(&d).to_vec();
         assert_eq!(s.row_text(&d, r[4]).as_deref(), Some("l6x"));
@@ -3367,7 +3550,7 @@ mod tests {
         s.pick(&d, 4);
         assert!(s.start_edit(&d, None));
         s.edit(&d, EditOp::Insert("!".into()));
-        assert!(s.save_all(&dir, false).is_empty());
+        assert!(s.save_all(false).is_empty());
         assert!(s.unsaved().is_empty());
         let texto = std::fs::read_to_string(dir.join("a.rs")).unwrap();
         assert!(texto.contains("l6!\nl7\n"));
@@ -3375,9 +3558,9 @@ mod tests {
         s.edit(&d, EditOp::Insert("?".into()));
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(dir.join("a.rs"), "otro\n").unwrap();
-        let errores = s.save_all(&dir, false);
+        let errores = s.save_all(false);
         assert_eq!(errores.len(), 1);
-        assert_eq!(errores[0].0, "a.rs");
+        assert_eq!(errores[0].0, dir.join("a.rs").display().to_string());
         assert!(matches!(errores[0].1, crate::diff_edit::SaveError::Changed));
         assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "otro\n");
         std::fs::remove_dir_all(&dir).ok();
@@ -3413,6 +3596,193 @@ mod tests {
             .as_deref(),
             Some("lz7")
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Repo A con cambios sin guardar; la pestaña pasa a B (otro `src/a.rs`).
+    #[test]
+    fn otra_carpeta_no_pisa_ni_escribe_en_la_anterior() {
+        let a = carpeta("raiz-a", &[("a.rs", &lineas(20))]);
+        let b = carpeta("raiz-b", &[("a.rs", &lineas(20))]);
+        let da = en(&a, vec![file("a.rs", vec![bloque(5)])]);
+        let db = en(&b, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&da);
+        s.pick(&da, 4);
+        assert!(s.start_edit(&da, None));
+        s.edit(&da, EditOp::Insert("A".into()));
+        // Llega el diff de B: se deja de editar A, sin soltarlo.
+        let m = s.merge(Arc::new(db.clone()), 0);
+        s.replace(Some(&da), &m);
+        assert!(!s.editing());
+        // Escribir o ⌘S con el diff de B no toca A.
+        s.edit(&m, EditOp::Insert("Z".into()));
+        assert!(matches!(s.save_current(&m), Ok(None)));
+        // Editar el a.rs de B no tira lo de A.
+        s.pick(&m, 4);
+        assert!(s.start_edit(&m, None));
+        s.edit(&m, EditOp::Insert("B".into()));
+        assert_eq!(
+            s.unsaved(),
+            vec![
+                a.join("a.rs").display().to_string(),
+                b.join("a.rs").display().to_string()
+            ]
+        );
+        let r = s.rows(&m).to_vec();
+        assert_eq!(s.row_text(&m, r[4]).as_deref(), Some("l6B"));
+        // De vuelta en A, sigue lo suyo.
+        let r = s.rows(&da).to_vec();
+        s.valid = false;
+        let r2 = s.rows(&da).to_vec();
+        assert_eq!(r.len(), r2.len());
+        assert_eq!(s.row_text(&da, r2[4]).as_deref(), Some("l6A"));
+        assert_eq!(std::fs::read_to_string(a.join("a.rs")).unwrap(), lineas(20));
+        std::fs::remove_dir_all(&a).ok();
+        std::fs::remove_dir_all(&b).ok();
+    }
+
+    #[test]
+    fn desplazamiento_de_la_fila_del_cursor() {
+        assert_eq!(scroll_x(10.0, 100.0, 8.0), 0.0);
+        assert_eq!(scroll_x(92.0, 100.0, 8.0), 0.0);
+        assert_eq!(scroll_x(150.0, 100.0, 8.0), 58.0);
+    }
+
+    #[test]
+    fn enter_conserva_la_sangria_y_tab_escribe_un_tabulador() {
+        let texto = "fn f() {\n    let a = 1;\n\tb();\n}\n";
+        let dir = carpeta("sangria", &[("a.rs", texto)]);
+        let c = |n: u32, t: &str| ln(Kind::Context, Some(n), Some(n), t);
+        let h = Hunk {
+            old_start: 1,
+            new_start: 1,
+            new_len: 4,
+            context: String::new(),
+            lines: vec![
+                c(1, "fn f() {"),
+                c(2, "    let a = 1;"),
+                c(3, "\tb();"),
+                c(4, "}"),
+            ],
+        };
+        let d = en(&dir, vec![file("a.rs", vec![h])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 2);
+        assert!(s.start_edit(&d, None));
+        s.edit(&d, EditOp::Newline);
+        s.edit(&d, EditOp::Insert("x".into()));
+        let r = s.rows(&d).to_vec();
+        assert_eq!(s.row_text(&d, r[3]).as_deref(), Some("    x"));
+        // Con tabulador, el tabulador; partir dentro de la sangría no la copia.
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, None));
+        s.edit(&d, EditOp::Newline);
+        s.edit(&d, EditOp::Insert("\t".into()));
+        let r = s.rows(&d).to_vec();
+        assert_eq!(s.row_text(&d, r[5]).as_deref(), Some("\t\t"));
+        s.pick(&d, 2);
+        assert!(s.start_edit(&d, Some(2)));
+        s.edit(&d, EditOp::Newline);
+        let r = s.rows(&d).to_vec();
+        assert_eq!(s.row_text(&d, r[2]).as_deref(), Some("  "));
+        assert_eq!(s.row_text(&d, r[3]).as_deref(), Some("  let a = 1;"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn arriba_y_abajo_recuerdan_la_columna() {
+        let texto = "una linea larga\nab\notra linea larga\n";
+        let dir = carpeta("columna", &[("a.rs", texto)]);
+        let c = |n: u32, t: &str| ln(Kind::Context, Some(n), Some(n), t);
+        let h = Hunk {
+            old_start: 1,
+            new_start: 1,
+            new_len: 3,
+            context: String::new(),
+            lines: vec![
+                c(1, "una linea larga"),
+                c(2, "ab"),
+                c(3, "otra linea larga"),
+            ],
+        };
+        let d = en(&dir, vec![file("a.rs", vec![h])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 1);
+        assert!(s.start_edit(&d, Some(10)));
+        s.edit(&d, EditOp::Down);
+        s.edit(&d, EditOp::Down);
+        s.edit(&d, EditOp::Insert("|".into()));
+        let r = s.rows(&d).to_vec();
+        assert_eq!(s.row_text(&d, r[3]).as_deref(), Some("otra linea| larga"));
+        // Moverse a los lados olvida la columna.
+        s.edit(&d, EditOp::Up);
+        s.edit(&d, EditOp::Left);
+        s.edit(&d, EditOp::Down);
+        s.edit(&d, EditOp::Insert("!".into()));
+        let r = s.rows(&d).to_vec();
+        assert_eq!(s.row_text(&d, r[3]).as_deref(), Some("o!tra linea| larga"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sin_guardar_no_se_prepara() {
+        let dir = carpeta("preparar", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, None));
+        assert!(!s.unsaved_at(&dir, "a.rs"));
+        s.edit(&d, EditOp::Insert("x".into()));
+        assert!(s.unsaved_at(&dir, "a.rs"));
+        assert!(!s.unsaved_at(Path::new("/otra"), "a.rs"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tras_guardar_las_filas_no_se_corren_hasta_el_diff_nuevo() {
+        let dir = carpeta("retener", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, None));
+        s.edit(&d, EditOp::Newline);
+        s.edit(&d, EditOp::Insert("n".into()));
+        assert!(matches!(s.save_current(&d), Ok(Some(_))));
+        // Con el diff de antes, cada fila sigue enseñando su línea.
+        let r = s.rows(&d).to_vec();
+        let textos: Vec<String> = r.iter().filter_map(|&row| s.row_text(&d, row)).collect();
+        assert_eq!(textos, ["l5", "viejo", "l6", "n", "l7", "l8"]);
+        assert!(!s.marked(&d, r[5]));
+        // Un diff de una consulta de antes del guardado no lo suelta.
+        let m = s.merge(Arc::new(d.clone()), 0);
+        s.replace(Some(&d), &m);
+        let textos: Vec<String> = s
+            .rows(&m)
+            .to_vec()
+            .iter()
+            .filter_map(|&row| s.row_text(&m, row))
+            .collect();
+        assert_eq!(textos, ["l5", "viejo", "l6", "n", "l7", "l8"]);
+        // El de después, con la línea añadida en el disco, sí.
+        let mut nuevo = bloque(5);
+        nuevo.lines.insert(3, ln(Kind::Added, None, Some(7), "n"));
+        for l in &mut nuevo.lines[4..] {
+            l.new = l.new.map(|n| n + 1);
+        }
+        nuevo.new_len = 5;
+        let d2 = en(&dir, vec![file("a.rs", vec![nuevo])]);
+        let m2 = s.merge(Arc::new(d2.clone()), u64::MAX);
+        assert_eq!(*m2, d2);
+        s.replace(Some(&m), &m2);
+        let r = s.rows(&m2).to_vec();
+        assert!(r.iter().all(|row| !matches!(row, Row::Written { .. })));
+        let textos: Vec<String> = r.iter().filter_map(|&row| s.row_text(&m2, row)).collect();
+        assert_eq!(textos, ["l5", "viejo", "l6", "n", "l7", "l8"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

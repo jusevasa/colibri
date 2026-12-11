@@ -87,6 +87,8 @@ pub struct T {
     pub diff_save_conflict: &'static str,
     /// Aviso del pie cuando ⌘S falla: «No se pudo guardar: <error>».
     pub diff_save_failed: fn(&str) -> String,
+    /// Aviso del pie cuando `s` se pulsa en un archivo con cambios sin guardar.
+    pub diff_save_first: &'static str,
     /// Cabecera de un archivo con todas sus líneas cambiadas en el índice.
     pub diff_staged: &'static str,
     /// Cabecera de un archivo con unas líneas en el índice y otras no.
@@ -322,6 +324,7 @@ pub const ES: T = T {
     diff_cant_edit: "Esta línea no se puede editar",
     diff_save_conflict: "El archivo cambió fuera; no se guardó",
     diff_save_failed: diff_save_failed_es,
+    diff_save_first: "Guarda el archivo antes de preparar",
     diff_staged: "preparado",
     diff_partial: "parcial",
     diff_conflict: "conflicto",
@@ -398,6 +401,7 @@ pub const EN: T = T {
     diff_cant_edit: "This line can't be edited",
     diff_save_conflict: "The file changed on disk; not saved",
     diff_save_failed: diff_save_failed_en,
+    diff_save_first: "Save the file before staging",
     diff_staged: "staged",
     diff_partial: "partial",
     diff_conflict: "conflict",
