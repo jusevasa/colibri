@@ -51,7 +51,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Resultado de un `s` del panel de cambios: vacío mientras corre git.
-type DiffOp = Arc<std::sync::Mutex<Option<Result<(), String>>>>;
+type DiffOp = Arc<std::sync::Mutex<Option<Result<(), diff::StageError>>>>;
 
 const TAB_BAR_H: f32 = 38.0;
 /// Colores que se le pueden poner a una pestaña desde su menú (clic derecho).
@@ -390,6 +390,9 @@ pub struct Win {
     /// `s` en marcha (con la pestaña que lo pidió): el hilo de `diff::apply_stage` deja aquí
     /// su resultado al acabar.
     diff_op: Option<(u64, DiffOp)>,
+    /// Acabó un `s` y aún no llegó un diff pedido después (`diff::launched` al acabar): hasta
+    /// entonces otro `s` usaría el diff de antes y caería fuera de sitio.
+    diff_wait: Option<u64>,
     /// Pedir el diff en la próxima pasada aunque no haya actividad (acabó un `s`).
     diff_kick: bool,
     /// Aviso del pie del panel: de qué pestaña es (`Session::id`; solo se ve en su panel),
@@ -475,6 +478,7 @@ impl Win {
             diff_shown: None,
             diff_edge: None,
             diff_op: None,
+            diff_wait: None,
             diff_kick: false,
             diff_note: None,
             preview: None,
@@ -1591,16 +1595,22 @@ impl App {
 
     /// `s` del panel: corre `diff::apply_stage` en un hilo de una sola vez (git puede tardar o
     /// esperar a un candado) que deja el resultado en `diff_op` y despierta las ventanas;
-    /// `diff_poll` lo recoge. Con otro `s` en marcha no se lanza nada: dos escrituras del
-    /// índice a la vez chocarían en `index.lock`.
+    /// `diff_poll` lo recoge. Con otro `s` en marcha, o hasta que llega el diff pedido tras el
+    /// último (`diff_wait`), no se lanza nada: dos escrituras del índice a la vez chocarían en
+    /// `index.lock`, y una con el diff de antes pondría las líneas donde no van. En un archivo
+    /// en conflicto, tampoco: el pie lo dice 4 s.
     fn diff_stage(&mut self, op: diff::StageOp) {
-        if self.w.diff_op.is_some() {
+        if self.w.diff_op.is_some() || self.w.diff_wait.is_some() {
             return;
         }
         let (Some((_, _, d)), Some(tab)) = (self.w.diff_shown.clone(), self.active_id()) else {
             return;
         };
-        if !d.files.iter().any(|f| f.path == op.path) {
+        let Some(file) = d.files.iter().find(|f| f.path == op.path) else {
+            return;
+        };
+        if file.conflict {
+            self.diff_notice(tab, i18n::t().chrome.diff_conflict_notice.to_string(), 4);
             return;
         }
         let slot: DiffOp = Default::default();
@@ -1658,6 +1668,10 @@ impl App {
         if s.agent.is_none() {
             let tab = s.id;
             self.diff_notice(tab, i18n::t().chrome.diff_no_agent.to_string(), 3);
+            // Lo escrito no se pierde: el próximo `c` lo trae.
+            if let Some(st) = self.diff_state() {
+                st.set_draft(comment.to_string());
+            }
             return;
         }
         let end = if s.bracketed() { "\n" } else { " " };
@@ -1690,6 +1704,14 @@ impl App {
             .map(|i| i.branch)
             .filter(|b| !b.is_empty());
         let (loaded, version) = self.w.diff_watch.get(ctx, &cwd, activity, urgent);
+        // Llegó un diff pedido después del último `s`: ya se puede pulsar otro.
+        if self
+            .w
+            .diff_wait
+            .is_some_and(|w| self.w.diff_watch.seen() > w)
+        {
+            self.w.diff_wait = None;
+        }
         let loaded = match loaded {
             diff::Loaded::Ready(d) => {
                 let seen = self.w.diff_shown.as_ref().map(|(_, v, _)| *v);
@@ -3901,9 +3923,18 @@ impl shell::App for App {
         {
             self.w.diff_op = None;
             self.w.diff_kick = true;
-            if let Err(e) = r {
-                let first = e.lines().next().unwrap_or_default();
-                self.diff_notice(tab, (i18n::t().chrome.diff_stage_failed)(first), 4);
+            self.w.diff_wait = Some(diff::launched());
+            let t = &i18n::t().chrome;
+            let note = match r {
+                Ok(()) => None,
+                Err(diff::StageError::Stale) => Some(t.diff_index_changed.to_string()),
+                Err(diff::StageError::Conflict) => Some(t.diff_conflict_notice.to_string()),
+                Err(diff::StageError::Git(e)) => {
+                    Some((t.diff_stage_failed)(e.lines().next().unwrap_or_default()))
+                }
+            };
+            if let Some(note) = note {
+                self.diff_notice(tab, note, 4);
             }
         }
         // El aviso del pie, mientras dure y solo en el panel de su pestaña: un solo cuadro

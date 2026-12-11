@@ -81,6 +81,12 @@ pub struct T {
     pub diff_staged: &'static str,
     /// Cabecera de un archivo con unas líneas en el índice y otras no.
     pub diff_partial: &'static str,
+    /// Cabecera de un archivo en conflicto (sin fusionar).
+    pub diff_conflict: &'static str,
+    /// Aviso del pie cuando `s` se pulsa en un archivo en conflicto.
+    pub diff_conflict_notice: &'static str,
+    /// Aviso del pie cuando `s` se hizo con un diff viejo: el índice cambió por debajo.
+    pub diff_index_changed: &'static str,
     /// Aviso del pie cuando `s` falla: «No se pudo preparar: <primera línea del error>».
     pub diff_stage_failed: fn(&str) -> String,
     /// Aviso del pie cuando `c` se pulsa en una pestaña sin agente.
@@ -295,6 +301,9 @@ pub const ES: T = T {
     diff_keys: "↑↓ desplazar   n p cambio   ⌘↑↓ archivo   ↵ plegar/abrir   s preparar   c comentar   esc volver a la terminal",
     diff_staged: "preparado",
     diff_partial: "parcial",
+    diff_conflict: "conflicto",
+    diff_conflict_notice: "Archivo en conflicto: resuélvelo en la terminal",
+    diff_index_changed: "El índice cambió; vuelve a intentarlo",
     diff_stage_failed: diff_stage_failed_es,
     diff_no_agent: "Sin agente en esta pestaña",
     diff_comment_hint: "Comentario para el agente · ↵ enviar · esc cancelar",
@@ -363,6 +372,9 @@ pub const EN: T = T {
     diff_keys: "↑↓ scroll   n p change   ⌘↑↓ file   ↵ fold/open   s stage   c comment   esc back to terminal",
     diff_staged: "staged",
     diff_partial: "partial",
+    diff_conflict: "conflict",
+    diff_conflict_notice: "File has conflicts: resolve it in the terminal",
+    diff_index_changed: "The index changed; try again",
     diff_stage_failed: diff_stage_failed_en,
     diff_no_agent: "No agent in this tab",
     diff_comment_hint: "Comment for the agent · ↵ send · esc cancel",

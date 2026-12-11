@@ -78,6 +78,9 @@ pub struct File {
     pub hunks: Vec<Hunk>,
     /// Lo que hay en el índice (vacío en los sin seguir).
     pub index: Index,
+    /// Sin fusionar (un conflicto de `merge`, `rebase`, `stash pop`…): el índice tiene sus
+    /// etapas y no un contenido, así que ni marcas ni `s` (que lo resolvería en silencio).
+    pub conflict: bool,
 }
 
 /// Un bloque de un diff -U0, crudo: su cabecera `@@` y sus líneas, tal como las dio git.
@@ -153,7 +156,7 @@ impl File {
     /// sí si el diff índice → árbol no la añade. Quitada: sí si el diff `HEAD` → índice la
     /// quita. Contexto, sin seguir o fuera de rango: no.
     pub fn line_staged(&self, hunk: usize, line: usize) -> bool {
-        if self.status == Status::Untracked {
+        if self.status == Status::Untracked || self.conflict {
             return false;
         }
         let Some(l) = self.hunks.get(hunk).and_then(|h| h.lines.get(line)) else {
@@ -189,7 +192,7 @@ impl File {
     /// Lo mismo sobre todas las líneas cambiadas del archivo. Sin líneas que mirar (binario,
     /// renombrado sin cambios, cambio de modo), según en qué diffs sale el archivo.
     pub fn stage(&self) -> Stage {
-        if self.status == Status::Untracked {
+        if self.status == Status::Untracked || self.conflict {
             return Stage::None;
         }
         let has_lines = self
@@ -353,6 +356,7 @@ fn blank(path: String) -> File {
         removed: 0,
         hunks: Vec::new(),
         index: Index::default(),
+        conflict: false,
     }
 }
 
@@ -463,12 +467,26 @@ fn parse_raw(text: &str) -> Vec<RawFile> {
     let mut files: Vec<RawFile> = Vec::new();
     let mut old_path: Option<String> = None;
     let mut in_hunk = false;
+    // Dentro de un `diff --cc` (archivo sin fusionar): se salta hasta el siguiente `diff --git`,
+    // o sus líneas caerían en el bloque del archivo anterior.
+    let mut skip = false;
     for line in text.split_inclusive('\n') {
         let bare = line.trim_end_matches('\n').trim_end_matches('\r');
         if let Some(rest) = bare.strip_prefix("diff --git ") {
             files.push((guess_path(rest), line.to_string(), Vec::new()));
             old_path = None;
             in_hunk = false;
+            skip = false;
+            continue;
+        }
+        if bare.starts_with("diff --cc ")
+            || bare.starts_with("diff --combined ")
+            || bare.starts_with("* Unmerged path ")
+        {
+            skip = true;
+            continue;
+        }
+        if skip {
             continue;
         }
         let Some((path, header, hunks)) = files.last_mut() else {
@@ -509,6 +527,15 @@ fn parse_raw(text: &str) -> Vec<RawFile> {
         }
     }
     files
+}
+
+/// Rutas sin fusionar de un `git diff --cached`: git las da como `* Unmerged path <ruta>`,
+/// sin comillas ni escapes.
+fn unmerged(text: &str) -> Vec<String> {
+    text.split_inclusive('\n')
+        .filter_map(|l| l.strip_prefix("* Unmerged path "))
+        .map(|p| p.strip_suffix('\n').unwrap_or(p).to_string())
+        .collect()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -605,8 +632,8 @@ pub fn load(dir: &Path) -> Option<Diff> {
     // Lo que hay en el índice sale de dos diffs más, sin contexto (baratos): corren a la vez
     // que el que se ve, en hilos que acaban aquí mismo (el tiempo de `load` no se suma).
     let (out, mut unstaged, mut staged) = std::thread::scope(|s| {
-        let unstaged = s.spawn(|| raw_diff(&root, &[]));
-        let staged = s.spawn(|| raw_diff(&root, &["--cached", base]));
+        let unstaged = s.spawn(|| raw_diff(&root, &[], &[]));
+        let staged = s.spawn(|| raw_diff(&root, &["--cached", base], &[]));
         let out = git(
             &root,
             &[
@@ -629,11 +656,12 @@ pub fn load(dir: &Path) -> Option<Diff> {
     });
     let mut files = parse(&String::from_utf8_lossy(&out?));
     for f in files.iter_mut() {
-        if let Some((_, header, hunks)) = unstaged.remove(&f.path) {
+        f.conflict = staged.unmerged.contains(&f.path);
+        if let Some((_, header, hunks)) = unstaged.files.remove(&f.path) {
             f.index.unstaged_header = header;
             f.index.unstaged = hunks;
         }
-        if let Some((_, header, hunks)) = staged.remove(&f.path) {
+        if let Some((_, header, hunks)) = staged.files.remove(&f.path) {
             f.index.staged_header = header;
             f.index.staged = hunks;
         }
@@ -657,9 +685,17 @@ pub fn load(dir: &Path) -> Option<Diff> {
     Some(Diff { root, files })
 }
 
-/// `git diff -U0 <extra>` desde la raíz, por ruta. Vacío si git falla.
-fn raw_diff(root: &Path, extra: &[&str]) -> std::collections::HashMap<String, RawFile> {
-    let mut args = vec!["diff"];
+/// Un `git diff -U0`: sus archivos por ruta y las rutas sin fusionar.
+#[derive(Default)]
+struct RawDiff {
+    files: std::collections::HashMap<String, RawFile>,
+    unmerged: Vec<String>,
+}
+
+/// `git diff -U0 <extra>` desde la raíz (solo `paths`, literales, si los hay). Vacío si git
+/// falla.
+fn raw_diff(root: &Path, extra: &[&str], paths: &[&str]) -> RawDiff {
+    let mut args = vec!["--literal-pathspecs", "diff"];
     args.extend_from_slice(extra);
     args.extend_from_slice(&[
         "-U0",
@@ -669,13 +705,21 @@ fn raw_diff(root: &Path, extra: &[&str]) -> std::collections::HashMap<String, Ra
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ]);
+    if !paths.is_empty() {
+        args.push("--");
+        args.extend_from_slice(paths);
+    }
     let Some(out) = git(root, &args) else {
         return Default::default();
     };
-    parse_raw(&String::from_utf8_lossy(&out))
-        .into_iter()
-        .map(|f| (f.0.clone(), f))
-        .collect()
+    let text = String::from_utf8_lossy(&out);
+    RawDiff {
+        files: parse_raw(&text)
+            .into_iter()
+            .map(|f| (f.0.clone(), f))
+            .collect(),
+        unmerged: unmerged(&text),
+    }
 }
 
 /// Qué hacer con `s`. `hunks` vacío = el archivo entero.
@@ -684,6 +728,18 @@ pub struct StageOp {
     pub path: String,
     /// Índices de bloques de `File::hunks` (del diff que se ve).
     pub hunks: Vec<usize>,
+}
+
+/// Por qué `apply_stage` no hizo nada.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StageError {
+    /// El archivo está sin fusionar: se resuelve en la terminal.
+    Conflict,
+    /// El índice (o el archivo) ya no es el del diff con el que se pidió: el parche caería
+    /// fuera de sitio. Toca esperar al diff nuevo.
+    Stale,
+    /// Git falló: su error (stderr).
+    Git(String),
 }
 
 /// Una orden de git que escribe el índice: sin `--no-optional-locks` (tiene que tomar el
@@ -785,31 +841,78 @@ fn apply_hunks(root: &Path, header: &str, hunks: &[&RawHunk], reverse: bool) -> 
 /// `hunks` vacío) no está entero preparado, prepara lo que falta (los bloques índice → árbol
 /// que se solapan con ellos por el lado nuevo); si lo están todos, los quita (los bloques
 /// `HEAD` → índice que se solapan por el lado viejo). Sin seguir: se añade entero. Binarios y
-/// renombrados: solo el archivo entero. Corre git y espera: para un hilo aparte.
-pub fn apply_stage(root: &Path, file: &File, op: &StageOp) -> Result<(), String> {
+/// renombrados: solo el archivo entero. En conflicto, nada (`StageError::Conflict`). Antes de
+/// escribir mira que el índice siga como en `file` (`StageError::Stale` si no). Corre git y
+/// espera: para un hilo aparte.
+pub fn apply_stage(root: &Path, file: &File, op: &StageOp) -> Result<(), StageError> {
+    if file.conflict {
+        return Err(StageError::Conflict);
+    }
     let path = op.path.as_str();
     if file.status == Status::Untracked {
-        return git_write(root, &["add", "--", path], None);
+        return git_write(root, &["add", "--", path], None).map_err(StageError::Git);
     }
+    let mut paths = vec![path];
+    if let Status::Renamed { from } = &file.status {
+        paths.insert(0, from.as_str());
+    }
+    let has_head = git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_some();
+    fresh(root, file, &paths, has_head)?;
+    stage_paths(root, file, op, &paths, has_head).map_err(StageError::Git)
+}
+
+/// ¿El índice y el archivo siguen como cuando se cargó `file`? Rehace los dos diffs `-U0` de
+/// `load` solo para sus rutas y los compara con `file.index`. Con un diff viejo (justo tras
+/// otro `s`, o con un `git add`/`stash`/`commit` en la terminal entre medias), un bloque `-U0`
+/// que solo inserta no tiene nada que comprobar y `git apply` lo pondría donde no es.
+fn fresh(root: &Path, file: &File, paths: &[&str], has_head: bool) -> Result<(), StageError> {
+    let base = if has_head { "HEAD" } else { EMPTY_TREE };
+    let (unstaged, staged) = std::thread::scope(|s| {
+        let unstaged = s.spawn(|| raw_diff(root, &[], paths));
+        let staged = raw_diff(root, &["--cached", base], paths);
+        (unstaged.join().unwrap_or_default(), staged)
+    });
+    if staged.unmerged.iter().any(|p| p == &file.path) {
+        return Err(StageError::Conflict);
+    }
+    let same = |d: &RawDiff, header: &str, hunks: &[RawHunk]| match d.files.get(&file.path) {
+        Some((_, h, r)) => h == header && r[..] == hunks[..],
+        None => header.is_empty() && hunks.is_empty(),
+    };
+    let ix = &file.index;
+    if same(&unstaged, &ix.unstaged_header, &ix.unstaged)
+        && same(&staged, &ix.staged_header, &ix.staged)
+    {
+        Ok(())
+    } else {
+        Err(StageError::Stale)
+    }
+}
+
+/// Lo de `apply_stage` una vez visto que se puede: `paths`, la ruta (con la vieja delante si
+/// es un renombrado).
+fn stage_paths(
+    root: &Path,
+    file: &File,
+    op: &StageOp,
+    paths: &[&str],
+    has_head: bool,
+) -> Result<(), String> {
+    let path = op.path.as_str();
     let whole = op.hunks.is_empty() || file.binary || matches!(file.status, Status::Renamed { .. });
     let ix = &file.index;
     if whole {
-        let mut paths = vec![path];
-        if let Status::Renamed { from } = &file.status {
-            paths.insert(0, from.as_str());
-        }
         if file.stage() != Stage::Full {
             let mut args = vec!["add", "-A", "--"];
-            args.extend(paths);
+            args.extend_from_slice(paths);
             return git_write(root, &args, None);
         }
-        let has_head = git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_some();
         if !has_head {
             return git_write(root, &["rm", "--cached", "-q", "--", path], None);
         }
         if ix.staged.is_empty() || file.binary || paths.len() > 1 {
             let mut args = vec!["reset", "-q", "--"];
-            args.extend(paths);
+            args.extend_from_slice(paths);
             return git_write(root, &args, None);
         }
         let all: Vec<&RawHunk> = ix.staged.iter().collect();
@@ -860,7 +963,18 @@ pub enum Loaded {
     Ready(Arc<Diff>),
 }
 
-type Stored = (PathBuf, u64, Option<Arc<Diff>>);
+/// Carpeta, versión, resultado y número de la consulta que lo dio (o lo confirmó igual).
+type Stored = (PathBuf, u64, Option<Arc<Diff>>, u64);
+
+/// Consultas lanzadas en toda la app: cada una lleva el número siguiente. Global y no por
+/// `Watch`, que se rehace al cerrar el panel: así un número nunca vuelve atrás.
+static LAUNCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Número de la última consulta lanzada (de cualquier `Watch`): las que salgan después
+/// llevarán uno mayor.
+pub fn launched() -> u64 {
+    LAUNCHED.load(Ordering::Relaxed)
+}
 
 /// Recalcula el diff en un hilo aparte, solo cuando la pestaña tuvo actividad, y guarda el
 /// último resultado. Un hilo por consulta, que termina; sin hilos ni repintados en reposo.
@@ -874,17 +988,26 @@ pub struct Watch {
     asked_at: Instant,
     /// Una consulta forzada que quedó pendiente porque había otra en curso.
     force: bool,
+    /// Número de la consulta que dio el resultado que devolvió el último `get`.
+    seen: u64,
 }
 
 impl Watch {
     pub fn new() -> Self {
         Self {
-            result: Arc::new(Mutex::new((PathBuf::new(), 0, None))),
+            result: Arc::new(Mutex::new((PathBuf::new(), 0, None, 0))),
             running: Arc::new(AtomicBool::new(false)),
             asked: None,
             asked_at: Instant::now() - MIN_GAP,
             force: false,
+            seen: 0,
         }
+    }
+
+    /// Número de la consulta (`launched`) que dio lo que devolvió el último `get`: si pasa de
+    /// uno tomado antes, ese diff se pidió después.
+    pub fn seen(&self) -> u64 {
+        self.seen
     }
 
     /// El diff de `cwd` y su versión, que sube cada vez que llega un resultado nuevo.
@@ -911,6 +1034,7 @@ impl Watch {
                 self.running.store(true, Ordering::Relaxed);
                 let (result, running, dir) =
                     (self.result.clone(), self.running.clone(), cwd.to_path_buf());
+                let serial = LAUNCHED.fetch_add(1, Ordering::Relaxed) + 1;
                 std::thread::spawn(move || {
                     let diff = load(&dir).map(Arc::new);
                     {
@@ -920,7 +1044,9 @@ impl Watch {
                         // trabajando, cada 3 s aunque no toque archivos).
                         if r.1 == 0 || r.0 != dir || r.2 != diff {
                             let version = r.1 + 1;
-                            *r = (dir, version, diff);
+                            *r = (dir, version, diff, serial);
+                        } else {
+                            r.3 = serial;
                         }
                     }
                     running.store(false, Ordering::Relaxed);
@@ -934,8 +1060,10 @@ impl Watch {
         // la consulta que quedó pendiente.
         let r = self.result.lock().unwrap();
         let loaded = if r.0 != cwd || r.1 == 0 {
+            self.seen = 0;
             Loaded::Pending
         } else {
+            self.seen = r.3;
             match &r.2 {
                 Some(d) => Loaded::Ready(d.clone()),
                 None => Loaded::NotRepo,
@@ -1668,7 +1796,10 @@ index 1111111..2222222 100644
             let t = Instant::now();
             let e = apply_stage(&d.root, f, &o).unwrap_err();
             assert!(t.elapsed() < Duration::from_secs(2));
-            assert!(e.contains("index.lock"), "{e}");
+            assert!(
+                matches!(&e, StageError::Git(e) if e.contains("index.lock")),
+                "{e:?}"
+            );
         }
     }
 
@@ -1768,5 +1899,129 @@ index 1111111..2222222 100644
             &parse_raw("diff --git a/y b/y\n--- /dev/null\n+++ b/y\n@@ -0,0 +1 @@\n+h\n")[0].2[0];
         assert!(rebase_hunk(nuevo, 0, false).starts_with("@@ -0,0 +1,1 @@\n"));
         assert!(rebase_hunk(nuevo, 0, true).starts_with("@@ -0,0 +1,1 @@\n"));
+    }
+
+    #[test]
+    fn diff_viejo_no_prepara_y_deja_el_indice() {
+        // El caso de la revisión: se prepara el bloque que añade 3 líneas arriba y, con el diff
+        // de antes, el que añade «Y» tras l25. Sin la comprobación, «Y» caía tras l22.
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), lineas(30)).unwrap();
+        commit_all(&dir);
+        let t = insertar(&lineas(30), 25, &["Y"]);
+        let t = insertar(&t, 2, &["n1", "n2", "n3"]);
+        std::fs::write(dir.join("a.txt"), t).unwrap();
+        let viejo = load(&dir).unwrap();
+        let f = archivo(&viejo, "a.txt");
+        assert_eq!(f.hunks.len(), 2);
+        apply_stage(&viejo.root, f, &op("a.txt", &[0])).unwrap();
+        let antes = indice(&dir, "a.txt");
+        assert_eq!(antes, insertar(&lineas(30), 2, &["n1", "n2", "n3"]));
+        assert_eq!(
+            apply_stage(&viejo.root, f, &op("a.txt", &[1])),
+            Err(StageError::Stale)
+        );
+        assert_eq!(indice(&dir, "a.txt"), antes);
+        // Lo mismo con el archivo entero y con un `git add` desde la terminal.
+        let d = load(&dir).unwrap();
+        run(&dir, &["add", "a.txt"]);
+        let f = archivo(&d, "a.txt");
+        assert_eq!(
+            apply_stage(&d.root, f, &op("a.txt", &[])),
+            Err(StageError::Stale)
+        );
+        // Con el diff nuevo, sí.
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[1])).unwrap();
+        assert_eq!(
+            indice(&dir, "a.txt"),
+            insertar(&lineas(30), 2, &["n1", "n2", "n3"])
+        );
+    }
+
+    #[test]
+    fn diff_cc_no_se_cuela_en_el_archivo_anterior() {
+        let t = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\ndiff --cc b\nindex 1,2..0\n--- a/b\n+++ b/b\n@@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< HEAD\ndiff --git a/c b/c\n--- a/c\n+++ b/c\n@@ -2,0 +3 @@\n+z\n";
+        let fs = parse_raw(t);
+        assert_eq!(fs.len(), 2);
+        assert_eq!(fs[0].2[0].text, "@@ -1 +1 @@\n-x\n+y\n");
+        assert_eq!(fs[1].0, "c");
+        assert_eq!(
+            unmerged("* Unmerged path a.txt\n* Unmerged path c ñ.txt\n"),
+            ["a.txt", "c ñ.txt"]
+        );
+    }
+
+    #[test]
+    fn conflicto_no_se_prepara_ni_se_resuelve() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("z.txt"), "x\n").unwrap();
+        commit_all(&dir);
+        run(&dir, &["checkout", "-q", "-b", "otra"]);
+        std::fs::write(dir.join("a.txt"), "a\nB\nc\n").unwrap();
+        commit_all(&dir);
+        run(&dir, &["checkout", "-q", "-"]);
+        std::fs::write(dir.join("a.txt"), "a\nBB\nc\n").unwrap();
+        commit_all(&dir);
+        // El merge falla por el conflicto (no se usa `run`, que exige éxito).
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["merge", "-q", "otra"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!ok);
+        std::fs::write(dir.join("z.txt"), "x\ny\n").unwrap();
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "a.txt");
+        assert!(f.conflict);
+        assert_ne!(f.stage(), Stage::Full);
+        assert!(!f.hunks.is_empty());
+        assert!((0..f.hunks[0].lines.len()).all(|i| !f.line_staged(0, i)));
+        // El otro archivo sigue como siempre.
+        let z = archivo(&d, "z.txt");
+        assert!(!z.conflict && z.index.unstaged.len() == 1);
+        for o in [op("a.txt", &[]), op("a.txt", &[0])] {
+            assert_eq!(apply_stage(&d.root, f, &o), Err(StageError::Conflict));
+        }
+        // Aunque el diff fuera de antes del conflicto: lo ve la comprobación.
+        let mut viejo = f.clone();
+        viejo.conflict = false;
+        assert_eq!(
+            apply_stage(&d.root, &viejo, &op("a.txt", &[])),
+            Err(StageError::Conflict)
+        );
+        assert!(salida(&dir, &["ls-files", "-u"]).contains("a.txt"));
+    }
+
+    #[test]
+    fn seen_dice_si_el_diff_se_pidio_despues() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "uno\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut w = Watch::new();
+        w.get(&ctx, &dir, 1, true);
+        let (_, v) = esperar(&mut w, &ctx, &dir, 1);
+        // Acaba un `s`: lo que hay se pidió antes.
+        let l = launched();
+        assert!(w.seen() <= l);
+        // La consulta urgente de después da el mismo diff (no sube la versión), pero cuenta.
+        w.get(&ctx, &dir, 1, true);
+        for _ in 0..500 {
+            let (_, v2) = w.get(&ctx, &dir, 1, false);
+            if w.seen() > l {
+                assert_eq!(v2, v);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no llegó el diff pedido después");
     }
 }

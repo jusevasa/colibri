@@ -73,6 +73,10 @@ pub struct State {
     pub comment: Option<String>,
     /// El campo se acaba de abrir: la próxima pasada le da el foco de egui.
     comment_focus: bool,
+    /// Lo escrito en un campo que se cerró sin enviar ni Esc (perdió el foco: un clic en otra
+    /// parte, se desplazó fuera de la vista, la pestaña pasó al fondo): el próximo `c` lo
+    /// abre con esto.
+    draft: String,
 }
 
 /// Anclas (ruta, línea nueva) de la fila elegida y de la que fija la vista.
@@ -150,7 +154,8 @@ fn trimmed(text: &str, max: usize) -> String {
 /// `ruta:N comentario` (`ruta:N-M` si la selección abarca varias líneas), con la ruta relativa
 /// a `cwd` si el archivo cuelga de ella y absoluta si no. Una línea quitada sola lleva su
 /// texto, porque su número es el de la línea nueva donde estaba: `ruta:N (línea quitada:
-/// «texto») comentario`. Una cabecera o una fila sin líneas, solo la ruta. Vacío: `None`.
+/// «texto») comentario`. Un tramo sin cambios plegado, las líneas que tapa (`ruta:N-M`). Una
+/// cabecera o una fila sin líneas, solo la ruta. Vacío: `None`.
 pub fn comment_text(
     diff: &Diff,
     rows: &[Row],
@@ -170,13 +175,22 @@ pub fn comment_text(
         .unwrap_or(&full)
         .display()
         .to_string();
-    // Una cabecera da 0 (sin número): con ella en la selección no se cuenta.
-    let nums: Vec<u32> = picked
+    // Una cabecera no tiene número: con ella en la selección no se cuenta. Un tramo sin
+    // cambios plegado cuenta por todas las líneas que tapa.
+    let spans: Vec<(u32, u32)> = picked
         .iter()
-        .filter(|r| !matches!(r, Row::File(_)))
-        .filter_map(|&r| row_new(diff, r))
+        .filter_map(|&r| match r {
+            Row::File(_) => None,
+            Row::Gap { file, hunk, .. } => {
+                gap_range(&diff.files[file], hunk).map(|(from, to)| (from, to - 1))
+            }
+            r => row_new(diff, r).map(|n| (n, n)),
+        })
         .collect();
-    let place = match (nums.iter().min(), nums.iter().max()) {
+    let place = match (
+        spans.iter().map(|s| s.0).min(),
+        spans.iter().map(|s| s.1).max(),
+    ) {
         (Some(a), Some(b)) if a == b => format!("{path}:{a}"),
         (Some(a), Some(b)) => format!("{path}:{a}-{b}"),
         _ => path,
@@ -330,7 +344,7 @@ impl State {
     /// Suelta filas y texto leído de los tramos (lo pesado), sin tocar las anclas guardadas.
     pub fn shed(&mut self) {
         self.mark = None;
-        self.comment = None;
+        self.close_comment(true);
         self.rows = Vec::new();
         self.texts = HashMap::new();
         self.valid = false;
@@ -507,10 +521,24 @@ impl State {
     }
 
     /// `c`: abre el campo de comentario bajo la selección (la ventana ya miró que hay agente).
+    /// Con lo que quedó de la última vez, si se cerró sin enviar ni Esc.
     pub fn open_comment(&mut self) {
-        self.comment = Some(String::new());
+        self.comment = Some(std::mem::take(&mut self.draft));
         self.comment_focus = true;
         self.follow = true;
+    }
+
+    /// Cierra el campo. `keep`: lo escrito queda de borrador para el próximo `c`; si no
+    /// (Esc, enviado), se tira.
+    pub fn close_comment(&mut self, keep: bool) {
+        if let Some(text) = self.comment.take() {
+            self.draft = if keep { text } else { String::new() };
+        }
+    }
+
+    /// Lo escrito vuelve a ser el borrador (se envió, pero no se pudo pegar).
+    pub fn set_draft(&mut self, text: String) {
+        self.draft = text;
     }
 
     /// Filas elegidas, de menor a mayor (una sola: las dos iguales).
@@ -521,17 +549,20 @@ impl State {
 
     /// Lo que haría `s` ahora: los bloques que toca la selección, o el archivo entero si
     /// incluye su cabecera (o una fila sin líneas: binario, sin leer, diff grande). En un
-    /// tramo sin cambios, nada.
+    /// tramo sin cambios, nada. En un archivo en conflicto, el archivo desde cualquier fila
+    /// (la ventana no toca git: avisa en el pie).
     pub fn stage_op(&mut self, diff: &Diff) -> Option<diff::StageOp> {
         let (a, b) = self.selection();
         let picked = self.rows(diff).get(a..=b)?;
         let f = diff.files.get(row_file(*picked.first()?))?;
-        let whole = picked.iter().any(|r| {
-            matches!(
-                r,
-                Row::File(_) | Row::Binary(_) | Row::Unread(_) | Row::Big(_)
-            )
-        });
+        // En conflicto, cualquier fila: la ventana no toca git y lo dice en el pie.
+        let whole = f.conflict
+            || picked.iter().any(|r| {
+                matches!(
+                    r,
+                    Row::File(_) | Row::Binary(_) | Row::Unread(_) | Row::Big(_)
+                )
+            });
         let mut hunks: Vec<usize> = picked
             .iter()
             .filter_map(|r| match r {
@@ -1010,7 +1041,7 @@ fn rows_ui(
     // El campo se dibuja con lo escrito fuera de `state` (la lista lo toma prestado).
     let mut comment = state.comment.take();
     let mut grab = std::mem::take(&mut state.comment_focus);
-    let mut result = None;
+    let mut end = None;
     // La selección se ve también mientras se escribe el comentario (el panel no tiene el
     // teclado: lo tiene el campo).
     let lit = active || comment.is_some();
@@ -1034,7 +1065,7 @@ fn rows_ui(
                             )
                             .0;
                         if let Some(text) = comment.as_mut() {
-                            result = comment_field(ui, pal, rect, text, font, cw, &mut grab);
+                            end = comment_field(ui, pal, rect, text, font, cw, &mut grab);
                         }
                         continue;
                     }
@@ -1057,13 +1088,29 @@ fn rows_ui(
     state.offset = out.inner.state.clamped_offset().y;
     // El campo perdió el foco sin que lo viera (se desplazó fuera de la vista y egui se lo
     // quitó): se cierra, o el panel se quedaría sin teclado (no lo toma con el campo abierto).
+    // Lo escrito queda de borrador.
     if comment.is_some() && !grab && !ui.memory(|m| m.has_focus(comment_id())) {
-        result.get_or_insert(Action::None);
+        end.get_or_insert(FieldEnd::Blur);
         ui.ctx().request_repaint();
     }
-    // Enviado o cancelado: se cierra. Si el campo no se llegó a dibujar (fuera de la vista),
-    // el foco se pide en la próxima pasada.
-    state.comment = comment.filter(|_| result.is_none());
+    // Enviado o cancelado: se cierra y se tira lo escrito; perdió el foco: se cierra y se
+    // guarda. Si el campo no se llegó a dibujar (fuera de la vista), el foco se pide en la
+    // próxima pasada.
+    state.comment = comment;
+    let result = end.map(|e| match e {
+        FieldEnd::Send(text) => {
+            state.close_comment(false);
+            Action::Comment(text)
+        }
+        FieldEnd::Cancel => {
+            state.close_comment(false);
+            Action::None
+        }
+        FieldEnd::Blur => {
+            state.close_comment(true);
+            Action::None
+        }
+    });
     state.comment_focus = grab && state.comment.is_some();
     if let Some(k) = clicked {
         state.pick(d, k);
@@ -1078,8 +1125,17 @@ fn rows_ui(
     result
 }
 
-/// El campo de comentario en su fila. Enter con texto: `Action::Comment`; Esc, Enter sin texto
-/// o perder el foco (un clic fuera): `Action::None` (se cierra sin pegar nada).
+/// Cómo se cerró el campo de comentario.
+enum FieldEnd {
+    /// Enter con texto.
+    Send(String),
+    /// Esc o Enter sin texto: se tira lo escrito.
+    Cancel,
+    /// Perdió el foco (un clic fuera, se desplazó fuera de la vista): queda de borrador.
+    Blur,
+}
+
+/// El campo de comentario en su fila; `None` mientras sigue abierto.
 fn comment_field(
     ui: &mut egui::Ui,
     pal: &Palette,
@@ -1088,7 +1144,7 @@ fn comment_field(
     font: &FontId,
     cw: f32,
     grab: &mut bool,
-) -> Option<Action> {
+) -> Option<FieldEnd> {
     let t = &i18n::t().chrome;
     let p = ui.painter();
     p.rect_filled(rect, 0.0, pal.accent.gamma_multiply(0.10));
@@ -1120,10 +1176,11 @@ fn comment_field(
         return None;
     }
     ui.ctx().request_repaint();
-    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
     Some(match text.trim() {
-        s if enter && !s.is_empty() => Action::Comment(s.to_string()),
-        _ => Action::None,
+        s if enter && !s.is_empty() => FieldEnd::Send(s.to_string()),
+        _ if enter || esc => FieldEnd::Cancel,
+        _ => FieldEnd::Blur,
     })
 }
 
@@ -1218,6 +1275,7 @@ fn draw_row(
                 tail.push((format!("\u{2212}{}", f.removed), pal.ansi[1]));
             }
             match f.stage() {
+                _ if f.conflict => tail.push((t.diff_conflict.to_string(), pal.muted)),
                 Stage::Full => tail.push((t.diff_staged.to_string(), pal.muted)),
                 Stage::Partial => tail.push((t.diff_partial.to_string(), pal.muted)),
                 Stage::None => {}
@@ -1339,6 +1397,7 @@ mod tests {
             removed: 0,
             hunks,
             index: Default::default(),
+            conflict: false,
         }
     }
 
@@ -2040,6 +2099,68 @@ mod tests {
         // En la raíz, relativa a ella.
         let t = comment_text(&d, &rows, (3, 3), Path::new("/r"), "hola");
         assert_eq!(t.as_deref(), Some("sub/x.rs:3 hola"));
+    }
+
+    #[test]
+    fn comentario_de_un_tramo_cita_sus_lineas() {
+        let d = para_comentar("a.rs", "/r");
+        let mut s = State::default();
+        let rows = s.rows(&d).to_vec();
+        assert!(matches!(rows[1], Row::Gap { .. }));
+        let t = comment_text(&d, &rows, (1, 1), Path::new("/r"), "mira");
+        assert_eq!(t.as_deref(), Some("a.rs:1-119 mira"));
+        // Del tramo a la primera añadida: desde el principio del tramo.
+        let t = comment_text(&d, &rows, (1, 3), Path::new("/r"), "mira");
+        assert_eq!(t.as_deref(), Some("a.rs:1-120 mira"));
+        // Un tramo de una sola línea: sin rango.
+        let mut una = d.clone();
+        let h = &mut una.files[0].hunks[0];
+        h.new_start = 2;
+        for (i, l) in h.lines.iter_mut().skip(1).enumerate() {
+            l.new = Some(2 + i as u32);
+        }
+        let rows = State::default().rows(&una).to_vec();
+        let t = comment_text(&una, &rows, (1, 1), Path::new("/r"), "mira");
+        assert_eq!(t.as_deref(), Some("a.rs:1 mira"));
+    }
+
+    #[test]
+    fn borrador_sobrevive_a_perder_el_foco_y_al_fondo() {
+        let mut s = State::default();
+        s.open_comment();
+        s.comment.as_mut().unwrap().push_str("a medias");
+        // Perdió el foco (clic fuera, desplazado fuera de la vista): se cierra y se guarda.
+        s.close_comment(true);
+        assert_eq!(s.comment, None);
+        s.open_comment();
+        assert_eq!(s.comment.as_deref(), Some("a medias"));
+        // La pestaña pasa al fondo (`park` → `shed`) con el campo abierto: también.
+        s.comment.as_mut().unwrap().push_str(" y más");
+        s.shed();
+        assert_eq!(s.comment, None);
+        s.open_comment();
+        assert_eq!(s.comment.as_deref(), Some("a medias y más"));
+        // Esc (o enviado): se tira.
+        s.close_comment(false);
+        s.open_comment();
+        assert_eq!(s.comment.as_deref(), Some(""));
+        // Enviado sin agente al que pegarlo: vuelve a ser el borrador.
+        s.close_comment(false);
+        s.set_draft("otra".into());
+        s.open_comment();
+        assert_eq!(s.comment.as_deref(), Some("otra"));
+    }
+
+    #[test]
+    fn en_conflicto_s_es_el_archivo_desde_cualquier_fila() {
+        let mut d = para_comentar("a.rs", "/r");
+        d.files[0].conflict = true;
+        let mut s = State::default();
+        for k in [1, 3] {
+            s.pick(&d, k);
+            let op = s.stage_op(&d).unwrap();
+            assert_eq!((op.path.as_str(), op.hunks.len()), ("a.rs", 0));
+        }
     }
 
     #[test]
