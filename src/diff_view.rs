@@ -383,6 +383,7 @@ pub fn show(
     loaded: &Loaded,
     branch: Option<&str>,
     font: &FontId,
+    free: bool,
 ) -> Action {
     let t = &i18n::t().chrome;
     let full = ui.max_rect();
@@ -397,7 +398,11 @@ pub fn show(
         Loaded::Ready(d) => Some(d.as_ref()),
         _ => None,
     };
-    if state.focus {
+    // El teclado es del panel si tiene el foco y nadie más lo tiene (`free`: ni un campo de
+    // texto, como el buscador de agentes, ni un cuadro, como la paleta). Si no, sus teclas
+    // también llegarían aquí: Enter elegiría el agente y además plegaría una fila.
+    let active = state.focus && free;
+    if active {
         keys(ui, state, diff);
     }
     let head = Rect::from_min_size(full.min, Vec2::new(full.width(), HEAD_H));
@@ -443,7 +448,7 @@ pub fn show(
     let Some(d) = diff else {
         return action;
     };
-    rows_ui(ui, pal, state, d, font, body);
+    rows_ui(ui, pal, state, d, font, body, active);
     action
 }
 
@@ -539,6 +544,7 @@ fn rows_ui(
     d: &Diff,
     font: &FontId,
     body: Rect,
+    active: bool,
 ) {
     let t = &i18n::t().chrome;
     let (row_h, cw) = ui
@@ -575,7 +581,7 @@ fn rows_ui(
                 if resp.clicked() {
                     clicked = Some(k);
                 }
-                let selected = k == state.sel && state.focus;
+                let selected = k == state.sel && active;
                 draw_row(ui, pal, state, d, row, rect, selected, font, &bold, cw, t);
             }
         })

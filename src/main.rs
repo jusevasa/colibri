@@ -3643,6 +3643,13 @@ impl shell::App for App {
             None
         };
         let mut diff_action = diff_view::Action::None;
+        // Nadie más tiene el teclado: ni un cuadro abierto ni un campo de texto de egui. Los
+        // buscadores se miran además por su marca, que sigue puesta en el cuadro en que
+        // sueltan el foco (Enter y Esc aún son suyos; ver `agents_panel`).
+        let diff_free = self.w.overlay == overlay::Overlay::None
+            && !self.w.agents_search_focus
+            && !self.w.search_focus
+            && ctx.memory(|m| m.focused().is_none());
         if let Some((loaded, branch)) = diff_loaded.as_ref().filter(|_| !self.w.diff.full) {
             let panel = if agents_right {
                 egui::Panel::left("diff")
@@ -3662,6 +3669,7 @@ impl shell::App for App {
                         loaded,
                         branch.as_deref(),
                         &diff_font,
+                        diff_free,
                     );
                 });
         }
@@ -3730,6 +3738,7 @@ impl shell::App for App {
                         loaded,
                         branch.as_deref(),
                         &diff_font,
+                        diff_free,
                     );
                 } else if let Some(s) = self.w.sessions.get_mut(self.w.active) {
                     let key = (s.id, focused);
