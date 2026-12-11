@@ -268,7 +268,7 @@ pub const ES: T = T {
     diff_not_repo: "Esta carpeta no es un repositorio git",
     diff_clean: "Sin cambios",
     diff_loading: "Calculando cambios…",
-    diff_keys: "↑↓ desplazar   n p cambio   ⌘↑↓ archivo   esc cerrar",
+    diff_keys: "↑↓ desplazar   n p cambio   ⌘↑↓ archivo   esc volver a la terminal",
     diff_full: "Ampliar",
     diff_close: "Cerrar  ⌘⇧D",
 
@@ -329,7 +329,7 @@ pub const EN: T = T {
     diff_not_repo: "This folder is not a git repository",
     diff_clean: "No changes",
     diff_loading: "Computing changes…",
-    diff_keys: "↑↓ scroll   n p change   ⌘↑↓ file   esc close",
+    diff_keys: "↑↓ scroll   n p change   ⌘↑↓ file   esc back to terminal",
     diff_full: "Expand",
     diff_close: "Close  ⌘⇧D",
 

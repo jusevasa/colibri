@@ -1392,7 +1392,11 @@ impl App {
         match kind {
             "open" => self.set_diff(true),
             "close" => self.set_diff(false),
-            "full" => self.w.diff.full = !self.w.diff.full,
+            "full" => {
+                self.w.diff.full = !self.w.diff.full;
+                // Ampliado va siempre con el foco (ver `ui`).
+                self.w.diff.focus |= self.w.diff.full;
+            }
             "fold" | "gap" => {
                 let (Some(n), Some((_, _, d))) = (n, self.w.diff_shown.clone()) else {
                     eprintln!("guion: diff {what}? (sin diff a la vista)");
@@ -3673,6 +3677,11 @@ impl shell::App for App {
         {
             self.w.diff.focus = false;
         }
+        // Ampliado tapa la terminal: si el panel pierde el foco por cualquier camino, vuelve
+        // a su hueco para que las teclas nunca vayan a una terminal que no se ve.
+        if !self.w.diff.focus {
+            self.w.diff.full = false;
+        }
         let focused = self.w.focused;
         if !self.show_agents {
             self.w.agents_search_focus = false;
@@ -3775,7 +3784,10 @@ impl shell::App for App {
 
         match diff_action {
             diff_view::Action::Close => self.set_diff(false),
-            diff_view::Action::ToggleFull => self.w.diff.full = !self.w.diff.full,
+            diff_view::Action::ToggleFull => {
+                self.w.diff.full = !self.w.diff.full;
+                self.w.diff.focus |= self.w.diff.full;
+            }
             diff_view::Action::None => {}
         }
         if let Some((chip, rect)) = chip_clicked {

@@ -344,7 +344,9 @@ fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) {
         )
     });
     if esc {
+        // Devuelve el teclado a la terminal; ampliado, además la vuelve a enseñar.
         state.focus = false;
+        state.full = false;
     }
     let Some(d) = diff else {
         return;
