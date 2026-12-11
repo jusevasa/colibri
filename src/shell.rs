@@ -184,7 +184,9 @@ fn reserve_due(presented_at: Option<Instant>, released: bool) -> Option<Instant>
 thread_local! {
     /// El hilo de la interfaz está dentro de una pasada de egui (`run_ui`): lo que pida
     /// repintar ahora lo pide la propia pasada (una animación, el segundo cuadro de
-    /// `request_repaint`), no un hilo de fondo ni una tecla.
+    /// `request_repaint`), no un hilo de fondo ni una tecla. Es del hilo, no de la ventana:
+    /// lo que la pasada de una ventana pida para otra (el `Pace` de una pestaña recién
+    /// movida) cuenta también como de la pasada; como mucho espera un refresco.
     static IN_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -201,7 +203,10 @@ fn run_marked<T>(f: impl FnOnce() -> T) -> T {
 /// (un refresco de la pantalla después): sin presentar no hay nada que espere al refresco, y
 /// una animación de egui que no cambia los píxeles (la barra de desplazamiento flotante que
 /// aparece sin verse al estrenar una `ScrollArea`) daba vueltas a la velocidad de la CPU.
-/// Lo que llega de fuera (salida de la terminal, el eco de una tecla) no espera.
+/// Lo que llega de fuera (salida de la terminal, el eco de una tecla) no espera, salvo que
+/// egui lo funda con lo pedido por la pasada: solo avisa si el retraso nuevo es menor que el
+/// pendiente (que se reinicia al empezar cada pasada), así que un `request_repaint_after(1 ms)`
+/// del hilo del PTY tras esa pasada no avisa y corre con ella, como mucho un refresco después.
 fn paced(when: Instant, from_pass: bool, floor: Option<Instant>) -> Instant {
     match floor {
         Some(floor) if from_pass => when.max(floor),
@@ -1165,6 +1170,45 @@ mod tests {
         assert_eq!(paced(now, true, None), now);
         let later = now + Duration::from_millis(250);
         assert_eq!(paced(later, true, Some(floor)), later);
+    }
+
+    /// Lo que se pide dentro de `run_marked` cuenta como de la pasada (`IN_PASS`); lo que pide
+    /// otro hilo a la vez, o una pasada de solo `logic()`, no.
+    #[test]
+    fn solo_lo_pedido_dentro_de_la_pasada_cuenta_como_de_ella() {
+        use std::sync::{Arc, Mutex};
+        // Un `Context` nuevo por caso: egui solo avisa si el retraso baja del pendiente.
+        let marked = |f: &dyn Fn(&egui::Context)| {
+            let ctx = egui::Context::default();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = seen.clone();
+            ctx.set_request_repaint_callback(move |_| {
+                sink.lock()
+                    .unwrap()
+                    .push(super::IN_PASS.with(std::cell::Cell::get));
+            });
+            f(&ctx);
+            seen.lock().unwrap().clone()
+        };
+        assert_eq!(
+            marked(&|ctx| super::run_marked(|| ctx.request_repaint())),
+            [true]
+        );
+        assert_eq!(marked(&|ctx| ctx.request_repaint()), [false]);
+        assert_eq!(
+            marked(&|ctx| super::run_marked(|| {
+                std::thread::scope(|s| {
+                    s.spawn(|| ctx.request_repaint());
+                });
+            })),
+            [false]
+        );
+        assert_eq!(
+            marked(&|ctx| {
+                let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| ctx.request_repaint());
+            }),
+            [false]
+        );
     }
 
     /// Con un agente trabajando hay pasadas de solo `logic()` entre las de interfaz (sin
