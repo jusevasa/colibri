@@ -386,6 +386,11 @@ pub enum Action {
     ToggleFull,
 }
 
+/// El foco de egui que toma el panel mientras tiene el teclado.
+pub fn keys_id() -> egui::Id {
+    egui::Id::unique("diff-panel-keys")
+}
+
 const HEAD_H: f32 = 40.0;
 const FOOT_H: f32 = 26.0;
 
@@ -470,8 +475,16 @@ pub fn show(
     // El panel mide lo que ocupa su contenido: sin esto, un cuadro sin filas («Calculando…»)
     // lo dejaría en su mínimo y ese ancho se guardaría.
     ui.expand_to_include_rect(full);
-    // Un clic en cualquier parte del panel le da el teclado.
-    if ui.input(|i| i.pointer.primary_pressed()) && ui.rect_contains_pointer(full) {
+    // Un clic en el panel le da el teclado; no uno en un menú o una ventana que flota encima
+    // (su capa es otra).
+    let layer = ui.layer_id();
+    if ui.input(|i| i.pointer.primary_pressed())
+        && ui.rect_contains_pointer(full)
+        && ui
+            .input(|i| i.pointer.interact_pos())
+            .and_then(|p| ui.ctx().layer_id_at(p))
+            .is_none_or(|l| l == layer)
+    {
         state.focus = true;
     }
     let diff = match loaded {
@@ -482,6 +495,29 @@ pub fn show(
     // texto, como el buscador de agentes, ni un cuadro, como la paleta). Si no, sus teclas
     // también llegarían aquí: Enter elegiría el agente y además plegaría una fila.
     let active = state.focus && free;
+    // Con el teclado, el panel se queda el foco de egui con el filtro de la terminal
+    // (`view::show`): sin él, Tab movería el foco a un botón y el panel dejaría de recibir
+    // teclas (`free` exige que nadie lo tenga, salvo él).
+    let keys_id = keys_id();
+    // Enfocable (sin clic ni arrastre, así no tapa las filas): uno solo de paso no cuenta como
+    // usado y egui le quitaría el foco en cuadros alternos.
+    ui.interact(full, keys_id, Sense::FOCUSABLE);
+    ui.memory_mut(|m| {
+        if active {
+            m.request_focus(keys_id);
+            m.set_focus_lock_filter(
+                keys_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        } else {
+            m.surrender_focus(keys_id);
+        }
+    });
     if active {
         keys(ui, state, diff);
     }

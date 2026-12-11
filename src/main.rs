@@ -3643,14 +3643,15 @@ impl shell::App for App {
         let diff_free = self.w.overlay == overlay::Overlay::None
             && !self.w.agents_search_focus
             && !self.w.search_focus
-            && ctx.memory(|m| m.focused().is_none());
+            && ctx.memory(|m| m.focused().is_none_or(|id| id == diff_view::keys_id()));
+        let mut diff_rect = None;
         if let Some((loaded, branch)) = diff_loaded.as_ref().filter(|_| !self.w.diff.full) {
             let panel = if agents_right {
                 egui::Panel::left("diff")
             } else {
                 egui::Panel::right("diff")
             };
-            panel
+            let shown = panel
                 .default_size(520.0)
                 .size_range(320.0..=1200.0)
                 .resizable(true)
@@ -3666,15 +3667,15 @@ impl shell::App for App {
                         diff_free,
                     );
                 });
+            diff_rect = Some(shown.response.rect);
         }
-        // Un clic en la terminal le devuelve el teclado.
+        // Un clic fuera del panel (la terminal, la barra de pestañas, el panel de agentes…)
+        // le quita el teclado: si no, lo que se escribe después no iría a ninguna parte.
         if self.w.diff.focus
-            && !self.w.diff.full
+            && let Some(rect) = diff_rect
             && ctx.input(|i| {
                 i.pointer.primary_pressed()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|p| self.w.term_rect.contains(p))
+                    && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))
             })
         {
             self.w.diff.focus = false;
