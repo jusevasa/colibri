@@ -356,7 +356,20 @@ pub fn load(dir: &Path) -> Option<Diff> {
     } else {
         EMPTY_TREE
     };
-    let out = git(&root, &["diff", base, "-U3", "--no-color", "--no-ext-diff"])?;
+    let out = git(
+        &root,
+        &[
+            "diff",
+            base,
+            "-U3",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            // Fijos: `diff.mnemonicPrefix` o `diff.noprefix` del usuario cambiarían las rutas.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ],
+    )?;
     let mut files = parse(&String::from_utf8_lossy(&out));
     if let Some(list) = git(&root, &["ls-files", "-z", "--others", "--exclude-standard"]) {
         for rel in list.split(|b| *b == 0).filter(|s| !s.is_empty()) {
@@ -497,6 +510,31 @@ index 1111111..2222222 100644
         assert_eq!(d.files.len(), 1);
         assert_eq!(d.files[0].path, "mis notas/canción.md");
         assert_eq!(d.files[0].added, 1);
+    }
+
+    fn ruta_con_config(clave: &str) {
+        let dir = repo();
+        run(&dir, &["config", clave, "true"]);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/x.rs"), "1\n").unwrap();
+        std::fs::write(dir.join("y.rs"), "1\n").unwrap();
+        commit_all(&dir);
+        std::fs::write(dir.join("a/x.rs"), "1\n2\n").unwrap();
+        std::fs::write(dir.join("y.rs"), "1\n2\n").unwrap();
+        let d = load(&dir).unwrap();
+        let mut rutas: Vec<_> = d.files.iter().map(|f| f.path.as_str()).collect();
+        rutas.sort();
+        assert_eq!(rutas, ["a/x.rs", "y.rs"]);
+    }
+
+    #[test]
+    fn rutas_con_mnemonic_prefix() {
+        ruta_con_config("diff.mnemonicPrefix");
+    }
+
+    #[test]
+    fn rutas_con_noprefix() {
+        ruta_con_config("diff.noprefix");
     }
 
     #[test]
