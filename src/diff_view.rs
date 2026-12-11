@@ -72,7 +72,7 @@ fn row_new(diff: &Diff, row: Row) -> Option<u32> {
             h.lines[line..]
                 .iter()
                 .find_map(|l| l.new)
-                .or(Some(span(h).0))
+                .or(Some(span(h).1))
         }
         Row::Shown { new, .. } => Some(new),
         Row::Gap { file, hunk, .. } => gap_range(&diff.files[file], hunk).map(|g| g.0),
@@ -253,6 +253,12 @@ impl State {
                     .map(|h| (f.path.clone(), span(&f.hunks[h]).0));
                 if let Some(k) = key {
                     self.opened.remove(&k);
+                }
+                // la selección vuelve a la fila del tramo (la primera de las mostradas)
+                if let Some((from, _)) = (0..f.hunks.len())
+                    .find_map(|h| gap_range(f, h).filter(|(a, b)| (*a..*b).contains(&new)))
+                {
+                    self.sel -= (new - from) as usize;
                 }
             }
             Row::Big(_) => {
@@ -528,6 +534,123 @@ mod tests {
                 line: 1
             }
         );
+    }
+
+    #[test]
+    fn cerrar_un_tramo_desde_una_fila_del_medio_vuelve_al_tramo() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 6;
+        s.toggle(&d);
+        s.sel = 6 + 30;
+        s.toggle(&d);
+        assert_eq!(s.sel, 6);
+        let k = s.sel;
+        assert!(matches!(s.rows(&d)[k], Row::Gap { hunk: 1, .. }));
+    }
+
+    #[test]
+    fn plegar_deja_la_seleccion_en_la_cabecera() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 11;
+        s.toggle(&d);
+        let k = s.sel;
+        assert_eq!(s.rows(&d)[k], Row::File(1));
+    }
+
+    #[test]
+    fn bloque_que_solo_borra_tiene_tramos_antes_y_despues() {
+        let borra = Hunk {
+            old_start: 20,
+            new_start: 19,
+            new_len: 0,
+            context: String::new(),
+            lines: vec![ln(Kind::Removed, Some(20), None, "x")],
+        };
+        let d = diff(vec![file("a.rs", vec![hunk(5), borra, hunk(30)])]);
+        let mut s = State::default();
+        let r = s.rows(&d).to_vec();
+        // hunk(5) cubre 5..=8; el borrado cae tras la 19: tramo 9..20 = 11 líneas
+        assert_eq!(
+            r[6],
+            Row::Gap {
+                file: 0,
+                hunk: 1,
+                lines: 11
+            }
+        );
+        assert_eq!(
+            r[7],
+            Row::Line {
+                file: 0,
+                hunk: 1,
+                line: 0
+            }
+        );
+        // tramo de 20 a 30: 10 líneas
+        assert_eq!(
+            r[8],
+            Row::Gap {
+                file: 0,
+                hunk: 2,
+                lines: 10
+            }
+        );
+        s.sel = 7;
+        assert_eq!(s.anchor(&d), Some(("a.rs".to_string(), 20)));
+    }
+
+    #[test]
+    fn quitada_al_final_del_bloque_se_ancla_tras_el_bloque() {
+        let h = Hunk {
+            old_start: 5,
+            new_start: 5,
+            new_len: 1,
+            context: String::new(),
+            lines: vec![ctx(5), ln(Kind::Removed, Some(6), None, "x")],
+        };
+        let d = diff(vec![file("a.rs", vec![h])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 3;
+        assert_eq!(s.anchor(&d), Some(("a.rs".to_string(), 6)));
+    }
+
+    #[test]
+    fn borrados_y_sin_seguir_no_tienen_tramos() {
+        let mut del = file("d.rs", vec![hunk(5)]);
+        del.status = Status::Deleted;
+        let mut sin = file("u.rs", vec![hunk(5)]);
+        sin.status = Status::Untracked;
+        let d = diff(vec![del, sin]);
+        let mut s = State::default();
+        let r = s.rows(&d);
+        assert!(!r.iter().any(|r| matches!(r, Row::Gap { .. })));
+        assert_eq!(r.len(), 10);
+    }
+
+    #[test]
+    fn binario_solo_tiene_cabecera_y_fila_binaria() {
+        let mut f = file("i.png", vec![]);
+        f.binary = true;
+        let d = diff(vec![f]);
+        let mut s = State::default();
+        assert_eq!(s.rows(&d), &[Row::File(0), Row::Binary(0)]);
+    }
+
+    #[test]
+    fn rows_recorta_la_seleccion_tras_encoger() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 15;
+        let corto = diff(vec![file("a.rs", vec![hunk(1)])]);
+        s.invalidate();
+        s.rows(&corto);
+        assert_eq!(s.sel, 4);
     }
 
     #[test]
