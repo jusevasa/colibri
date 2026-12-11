@@ -11,10 +11,6 @@ mod config;
 mod dashboard;
 mod debug;
 mod diff;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "lo usa el panel en la tarea siguiente")
-)]
 mod diff_edit;
 mod diff_view;
 mod disk;
@@ -1566,6 +1562,34 @@ impl App {
                 }
                 st.follow = true;
             }
+            // Como `e` sobre la fila n (desde 0): la elige y la edita, con el teclado.
+            "edit" => {
+                self.diff_follow();
+                let (Some(n), Some((_, _, d))) = (n, self.w.diff_shown.clone()) else {
+                    eprintln!("guion: diff edit? (sin diff a la vista)");
+                    return;
+                };
+                let Some(st) = self.diff_state() else {
+                    eprintln!("guion: diff edit? (panel cerrado)");
+                    return;
+                };
+                st.pick(&d, n);
+                if st.start_edit(&d, None) {
+                    st.focus = true;
+                } else {
+                    eprintln!("guion: diff edit {n}? (no se puede editar)");
+                }
+            }
+            // Como ⌘S.
+            "save" => {
+                self.diff_follow();
+                if let Some(diff_view::Action::SaveConflict(path)) = self.diff_save() {
+                    eprintln!("guion: diff save: {path} cambió en el disco");
+                    if let Some(tab) = self.active_id() {
+                        self.diff_notice(tab, i18n::t().chrome.diff_save_conflict.to_string(), 4);
+                    }
+                }
+            }
             "fold" | "gap" => {
                 self.diff_follow();
                 let (Some(n), Some((_, _, d))) = (n, self.w.diff_shown.clone()) else {
@@ -1627,6 +1651,30 @@ impl App {
             *slot.lock().unwrap() = Some(r);
             shell::wake_all();
         });
+    }
+
+    /// ⌘S en el panel: guarda el archivo con el cursor (o el de la fila elegida) y pide el
+    /// diff en el acto. Si el archivo cambió en el disco devuelve `SaveConflict`; otro error,
+    /// al pie 4 s.
+    fn diff_save(&mut self) -> Option<diff_view::Action> {
+        let (Some((_, _, d)), Some(tab)) = (self.w.diff_shown.clone(), self.active_id()) else {
+            return None;
+        };
+        let r = self.diff_state()?.save_current(&d);
+        match r {
+            Ok(Some(_)) => {
+                self.w.diff_kick = true;
+                None
+            }
+            Ok(None) => None,
+            Err((path, diff_edit::SaveError::Changed)) => {
+                Some(diff_view::Action::SaveConflict(path))
+            }
+            Err((_, diff_edit::SaveError::Io(e))) => {
+                self.diff_notice(tab, (i18n::t().chrome.diff_save_failed)(&e), 4);
+                None
+            }
+        }
     }
 
     /// Aviso en el pie del panel de cambios de la pestaña `tab` durante `secs` segundos.
@@ -1721,15 +1769,25 @@ impl App {
         let loaded = match loaded {
             diff::Loaded::Ready(d) => {
                 let seen = self.w.diff_shown.as_ref().map(|(_, v, _)| *v);
-                if seen != Some(version) {
-                    // Las anclas se toman con el diff viejo, con el que se construyeron las
-                    // filas: la misma línea elegida y la misma vista en pantalla.
-                    let old = self.w.diff_shown.take().map(|(_, _, old)| old);
-                    if let Some(st) = self.diff_state() {
-                        st.replace(old.as_deref(), &d);
+                let d = match &self.w.diff_shown {
+                    Some((_, _, shown)) if seen == Some(version) => shown.clone(),
+                    _ => {
+                        // Los archivos con cambios sin guardar no cambian (`State::merge`).
+                        // Las anclas se toman con el diff viejo, con el que se construyeron
+                        // las filas: la misma línea elegida y la misma vista en pantalla.
+                        let old = self.w.diff_shown.take().map(|(_, _, old)| old);
+                        let d = match self.diff_state() {
+                            Some(st) => {
+                                let d = st.merge(d);
+                                st.replace(old.as_deref(), &d);
+                                d
+                            }
+                            None => d,
+                        };
+                        self.w.diff_shown = Some((cwd, version, d.clone()));
+                        d
                     }
-                    self.w.diff_shown = Some((cwd, version, d.clone()));
-                }
+                };
                 diff::Loaded::Ready(d)
             }
             diff::Loaded::Pending => match &self.w.diff_shown {
@@ -2133,7 +2191,26 @@ impl App {
         }
         match step {
             Some(debug::Step::Type(text)) => {
-                if let Some(s) = self.w.sessions.get_mut(self.w.active) {
+                // Con el panel editando, lo escrito va a él como del teclado (Enter, `\n`).
+                if self.diff_ref().is_some_and(|st| st.focus && st.editing()) {
+                    for (i, piece) in text.split('\r').enumerate() {
+                        if i > 0 {
+                            for pressed in [true, false] {
+                                self.script_pointer.push(egui::Event::Key {
+                                    key: egui::Key::Enter,
+                                    physical_key: None,
+                                    pressed,
+                                    repeat: false,
+                                    modifiers: egui::Modifiers::NONE,
+                                });
+                            }
+                        }
+                        if !piece.is_empty() {
+                            self.script_pointer
+                                .push(egui::Event::Text(piece.to_string()));
+                        }
+                    }
+                } else if let Some(s) = self.w.sessions.get_mut(self.w.active) {
                     s.input(text.into_bytes());
                 }
             }
@@ -4134,18 +4211,50 @@ impl shell::App for App {
                 }
             });
 
-        match diff_action {
-            diff_view::Action::Close => self.set_diff(false),
-            diff_view::Action::ToggleFull => {
-                if let Some(st) = self.diff_state() {
-                    st.full = !st.full;
-                    st.focus |= st.full;
+        // Lo que pide el panel; guardar puede acabar en un conflicto, que se atiende igual.
+        let mut next = Some(diff_action);
+        while let Some(action) = next.take() {
+            match action {
+                diff_view::Action::Close => self.set_diff(false),
+                diff_view::Action::ToggleFull => {
+                    if let Some(st) = self.diff_state() {
+                        st.full = !st.full;
+                        st.focus |= st.full;
+                    }
                 }
+                diff_view::Action::Stage(op) => self.diff_stage(op),
+                diff_view::Action::OpenComment => self.diff_open_comment(&ctx),
+                diff_view::Action::Comment(text) => self.diff_comment(&text),
+                diff_view::Action::CantEdit => {
+                    if let Some(tab) = self.active_id() {
+                        self.diff_notice(tab, i18n::t().chrome.diff_cant_edit.to_string(), 3);
+                    }
+                }
+                diff_view::Action::Save => next = self.diff_save(),
+                // Hasta que haya pregunta (sobrescribir, descartar, cancelar), el pie lo dice.
+                diff_view::Action::SaveConflict(_) => {
+                    if let Some(tab) = self.active_id() {
+                        self.diff_notice(tab, i18n::t().chrome.diff_save_conflict.to_string(), 4);
+                    }
+                }
+                diff_view::Action::None => {}
             }
-            diff_view::Action::Stage(op) => self.diff_stage(op),
-            diff_view::Action::OpenComment => self.diff_open_comment(&ctx),
-            diff_view::Action::Comment(text) => self.diff_comment(&text),
-            diff_view::Action::None => {}
+        }
+        // La ventana de composición del sistema (acentos, emoji) va al cursor del panel
+        // mientras se edita; la terminal, que se pinta después del panel, la puso en el suyo.
+        if let Some(caret) = self
+            .diff_ref()
+            .filter(|st| st.focus && st.editing())
+            .and_then(|st| st.caret)
+        {
+            ctx.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect: caret,
+                    cursor_rect: caret,
+                    should_interrupt_composition: false,
+                })
+            });
         }
         if let Some((chip, rect)) = chip_clicked {
             if chip == session::CHIP_CHANGES {

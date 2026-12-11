@@ -77,6 +77,16 @@ pub struct T {
     pub diff_loading: &'static str,
     /// Pie con las teclas del panel.
     pub diff_keys: &'static str,
+    /// Pie con las teclas mientras se edita una línea.
+    pub diff_edit_keys: &'static str,
+    /// Cabecera de un archivo con cambios sin guardar (tras `+N −M`).
+    pub diff_unsaved: &'static str,
+    /// Aviso del pie cuando `e` (o el doble clic) cae en algo que no se puede editar.
+    pub diff_cant_edit: &'static str,
+    /// Aviso del pie cuando ⌘S no escribe porque el archivo cambió en el disco.
+    pub diff_save_conflict: &'static str,
+    /// Aviso del pie cuando ⌘S falla: «No se pudo guardar: <error>».
+    pub diff_save_failed: fn(&str) -> String,
     /// Cabecera de un archivo con todas sus líneas cambiadas en el índice.
     pub diff_staged: &'static str,
     /// Cabecera de un archivo con unas líneas en el índice y otras no.
@@ -207,6 +217,14 @@ fn diff_files_en(n: usize) -> String {
     }
 }
 
+fn diff_save_failed_es(err: &str) -> String {
+    format!("No se pudo guardar: {err}")
+}
+
+fn diff_save_failed_en(err: &str) -> String {
+    format!("Could not save: {err}")
+}
+
 fn diff_stage_failed_es(err: &str) -> String {
     format!("No se pudo preparar: {err}")
 }
@@ -298,7 +316,12 @@ pub const ES: T = T {
     diff_not_repo: "Esta carpeta no es un repositorio git",
     diff_clean: "Sin cambios",
     diff_loading: "Calculando cambios…",
-    diff_keys: "↑↓ desplazar   n p cambio   ⌘↑↓ archivo   ↵ plegar/abrir   s preparar   c comentar   esc volver a la terminal",
+    diff_keys: "↑↓ desplazar   n p cambio   ⌘↑↓ archivo   ↵ plegar/abrir   s preparar   c comentar   e editar   esc volver a la terminal",
+    diff_edit_keys: "←→↑↓ mover   ⌘Z deshacer   ⇧⌘Z rehacer   ⌘S guardar   esc dejar de editar",
+    diff_unsaved: "● sin guardar",
+    diff_cant_edit: "Esta línea no se puede editar",
+    diff_save_conflict: "El archivo cambió fuera; no se guardó",
+    diff_save_failed: diff_save_failed_es,
     diff_staged: "preparado",
     diff_partial: "parcial",
     diff_conflict: "conflicto",
@@ -369,7 +392,12 @@ pub const EN: T = T {
     diff_not_repo: "This folder is not a git repository",
     diff_clean: "No changes",
     diff_loading: "Computing changes…",
-    diff_keys: "↑↓ scroll   n p change   ⌘↑↓ file   ↵ fold/open   s stage   c comment   esc back to terminal",
+    diff_keys: "↑↓ scroll   n p change   ⌘↑↓ file   ↵ fold/open   s stage   c comment   e edit   esc back to terminal",
+    diff_edit_keys: "←→↑↓ move   ⌘Z undo   ⇧⌘Z redo   ⌘S save   esc stop editing",
+    diff_unsaved: "● unsaved",
+    diff_cant_edit: "This line can't be edited",
+    diff_save_conflict: "The file changed on disk; not saved",
+    diff_save_failed: diff_save_failed_en,
     diff_staged: "staged",
     diff_partial: "partial",
     diff_conflict: "conflict",

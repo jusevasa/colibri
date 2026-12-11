@@ -25,8 +25,10 @@ pub enum Step {
     /// Panel de revisión de cambios: `diff open|close|full`, `diff fold <n>` (pliega o
     /// despliega el archivo n), `diff gap <n>` (abre el tramo n, contando desde 0 entre
     /// todos los tramos sin cambios), `diff select <n>` (elige la fila n, desde 0),
-    /// `diff extend <±n>` (como ⇧↓/⇧↑ n veces), `diff stage` (como pulsar `s`) y
-    /// `diff comment [texto]` (como pulsar `c`; con texto, lo escribe y lo envía como Enter).
+    /// `diff extend <±n>` (como ⇧↓/⇧↑ n veces), `diff stage` (como pulsar `s`),
+    /// `diff comment [texto]` (como pulsar `c`; con texto, lo escribe y lo envía como Enter),
+    /// `diff edit <n>` (elige la fila n y la edita, como `e`; después `type` y `key` van al
+    /// texto) y `diff save` (como ⌘S).
     Diff(String),
     /// Dibuja los botones de las filas como si el puntero estuviera encima.
     Hover,
