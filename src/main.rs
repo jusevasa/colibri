@@ -1454,16 +1454,10 @@ impl App {
             diff::Loaded::Ready(d) => {
                 let seen = self.w.diff_shown.as_ref().map(|(_, v, _)| *v);
                 if seen != Some(version) {
-                    // El ancla se toma con el diff viejo, con el que se construyeron las filas.
-                    let anchor = self
-                        .w
-                        .diff_shown
-                        .as_ref()
-                        .and_then(|(_, _, old)| self.w.diff.anchor(old));
-                    self.w.diff.invalidate();
-                    if let Some(a) = anchor {
-                        self.w.diff.restore(&d, a);
-                    }
+                    // Las anclas se toman con el diff viejo, con el que se construyeron las
+                    // filas: la misma línea elegida y la misma vista en pantalla.
+                    let old = self.w.diff_shown.take().map(|(_, _, old)| old);
+                    self.w.diff.replace(old.as_deref(), &d);
                     self.w.diff_shown = Some((cwd, version, d.clone()));
                 }
                 diff::Loaded::Ready(d)

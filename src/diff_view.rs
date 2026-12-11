@@ -49,6 +49,14 @@ pub struct State {
     pub follow: bool,
     /// Desplazamiento de la lista en la última pasada.
     offset: f32,
+    /// Alto de una fila en la última pasada (0 = aún no se dibujó).
+    row_h: f32,
+    /// Desplazamiento que aplicará la próxima pasada (lo fija `replace` para que lo que se
+    /// estaba viendo no se mueva al llegar un diff nuevo).
+    pending_offset: Option<f32>,
+    /// Se desplazó con la rueda después del último movimiento con el teclado: la vista manda
+    /// sobre la línea elegida (que puede haber quedado fuera) a la hora de anclar.
+    wheel: bool,
     rows: Vec<Row>,
     valid: bool,
     texts: HashMap<String, Vec<String>>,
@@ -96,6 +104,23 @@ fn row_file(row: Row) -> usize {
         Row::File(i) | Row::Big(i) | Row::Binary(i) | Row::Unread(i) => i,
         Row::Gap { file, .. } | Row::Shown { file, .. } | Row::Line { file, .. } => file,
     }
+}
+
+/// Fila que sirve de ancla al llegar un diff nuevo: la elegida o, si se desplazó con la
+/// rueda desde el último movimiento con el teclado, la primera visible.
+fn view_row(sel: usize, offset: f32, row_h: f32, wheel: bool) -> usize {
+    if wheel && row_h > 0.0 {
+        (offset / row_h).floor().max(0.0) as usize
+    } else {
+        sel
+    }
+}
+
+/// Desplazamiento con el que la fila `new_row` queda a la misma altura en pantalla que tenía
+/// `old_row` con el desplazamiento `offset`.
+fn kept_offset(old_row: usize, new_row: usize, row_h: f32, offset: f32) -> f32 {
+    let y = old_row as f32 * row_h - offset;
+    (new_row as f32 * row_h - y).max(0.0)
 }
 
 impl State {
@@ -163,19 +188,62 @@ impl State {
     }
 
     /// (ruta, línea nueva) de la fila elegida; la línea es 0 en cabeceras y filas sin número.
+    #[cfg(test)]
     pub fn anchor(&self, diff: &Diff) -> Option<(String, u32)> {
-        let row = *self.rows.get(self.sel)?;
+        self.anchor_at(diff, self.sel)
+    }
+
+    fn anchor_at(&self, diff: &Diff, k: usize) -> Option<(String, u32)> {
+        let row = *self.rows.get(k)?;
         let path = diff.files.get(row_file(row))?.path.clone();
         Some((path, row_new(diff, row).unwrap_or(0)))
     }
 
     pub fn restore(&mut self, diff: &Diff, anchor: (String, u32)) {
-        let (path, new) = anchor;
-        self.rows(diff);
-        let Some(fi) = diff.files.iter().position(|f| f.path == path) else {
-            self.sel = self.sel.min(self.rows.len().saturating_sub(1));
-            return;
+        match self.find(diff, &anchor) {
+            Some(k) => self.sel = k,
+            None => self.sel = self.sel.min(self.rows.len().saturating_sub(1)),
+        }
+    }
+
+    /// Sustituye el diff que se ve (`old`, con el que se construyeron las filas) por `new`:
+    /// la línea elegida sigue siendo la misma y lo que se estaba viendo no se mueve en
+    /// pantalla aunque cambien filas por encima.
+    pub fn replace(&mut self, old: Option<&Diff>, new: &Diff) {
+        let old_sel = self.sel;
+        let view = view_row(old_sel, self.offset, self.row_h, self.wheel);
+        // Las anclas se toman con el diff viejo y sus filas al día (un plegado reciente las
+        // deja caducas).
+        let (sel_anchor, view_anchor) = match old {
+            Some(o) => {
+                self.rows(o);
+                (self.anchor_at(o, old_sel), self.anchor_at(o, view))
+            }
+            None => (None, None),
         };
+        self.invalidate();
+        let anchored = sel_anchor.is_some();
+        match sel_anchor {
+            Some(a) => self.restore(new, a),
+            None => self.sel = self.sel.min(self.rows(new).len().saturating_sub(1)),
+        }
+        let new_view = if view == old_sel {
+            anchored.then_some(self.sel)
+        } else {
+            view_anchor.and_then(|a| self.find(new, &a))
+        };
+        if let Some(k) = new_view.filter(|_| self.row_h > 0.0) {
+            self.pending_offset = Some(kept_offset(view, k, self.row_h, self.offset));
+        }
+    }
+
+    /// Fila de `diff` que corresponde a un ancla (ruta, línea nueva): la exacta, la primera
+    /// posterior del mismo archivo o su cabecera. None si el archivo ya no está.
+    fn find(&mut self, diff: &Diff, anchor: &(String, u32)) -> Option<usize> {
+        let (path, new) = anchor;
+        let new = *new;
+        self.rows(diff);
+        let fi = diff.files.iter().position(|f| f.path == *path)?;
         let mut best = None;
         for (k, &row) in self.rows.iter().enumerate() {
             if row_file(row) != fi {
@@ -200,9 +268,7 @@ impl State {
                 _ => {}
             }
         }
-        if let Some(k) = best {
-            self.sel = k;
-        }
+        best
     }
 
     pub fn next_change(&mut self, diff: &Diff, forward: bool) {
@@ -385,6 +451,7 @@ fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) {
     }
     if state.sel != before || enter {
         state.follow = true;
+        state.wheel = false;
     }
 }
 
@@ -564,33 +631,49 @@ fn rows_ui(
         .ctx()
         .fonts_mut(|f| (f.row_height(font), f.glyph_width(font, '0')));
     let row_h = (row_h + 4.0).round();
+    state.row_h = row_h;
     let bold = FontId::new(font.size, FontFamily::Name("term-bold".into()));
     let total = state.rows(d).len();
     let mut area = egui::ScrollArea::vertical()
         .id_salt("diff-rows")
         .auto_shrink([false, false]);
+    // Lo que fijó un diff nuevo (`replace`) y, encima, lo que pida la selección.
+    let mut offset = state.pending_offset.take();
+    let anchored = offset.is_some();
     if std::mem::take(&mut state.follow) {
         // Lo justo para que la fila elegida quede dentro.
         let top = state.sel as f32 * row_h;
         let view = body.height();
-        let mut offset = state.offset;
-        if top < offset {
-            offset = top;
-        } else if top + row_h > offset + view {
-            offset = top + row_h - view;
+        let mut o = offset.unwrap_or(state.offset);
+        if top < o {
+            o = top;
+        } else if top + row_h > o + view {
+            o = top + row_h - view;
         }
-        area = area.vertical_scroll_offset(offset.max(0.0));
+        offset = Some(o);
+    }
+    if let Some(o) = offset {
+        area = area.vertical_scroll_offset(o.max(0.0));
     }
     // Desplazar con la rueda sobre el panel o navegar con el teclado: modo fluido del pintor,
     // como en la terminal (sin él, un cuadro cada tres refrescos: 20/s a 60 Hz).
     let (events, scroll_y) = ui.input(|i| (i.events.clone(), i.smooth_scroll_delta.y));
     let scrolling = scroll_y != 0.0 && ui.rect_contains_pointer(body);
+    if scrolling {
+        state.wheel = true;
+    }
     if crate::view::wants_smooth(&events, active, scrolling, false) {
         crate::shell::animating(ui.ctx());
     }
     let mut clicked = None;
     let out = ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        // El desplazamiento anclado cae fuera de los límites del cuadro anterior (las filas
+        // nuevas aún no contaban): con el rebote de los bordes, egui lo devolvería hacia arriba
+        // poco a poco. Sin rebote, al final del cuadro se ajusta a los límites ya nuevos.
+        if anchored {
+            ui.spacing_mut().scroll.kinetic.rubber_band = false;
+        }
         area.show_rows(ui, row_h, total, |ui, range| {
             let first = range.start;
             let visible: Vec<Row> = state.rows(d)[range].to_vec();
@@ -609,6 +692,7 @@ fn rows_ui(
     state.offset = out.inner.state.clamped_offset().y;
     if let Some(k) = clicked {
         state.sel = k;
+        state.wheel = false;
         if let Some(&row) = state.rows(d).get(k)
             && matches!(row, Row::File(_) | Row::Gap { .. } | Row::Big(_))
         {
@@ -1176,6 +1260,80 @@ mod tests {
         assert_eq!(s.gap_text(&d, i, 2), "dos");
         assert_eq!(s.gap_text(&d, i, 99), "");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cuentas_del_ancla_de_la_vista() {
+        // Con el teclado manda la elegida; tras la rueda, la primera visible.
+        assert_eq!(view_row(7, 100.0, 20.0, false), 7);
+        assert_eq!(view_row(7, 100.0, 20.0, true), 5);
+        assert_eq!(view_row(7, 110.0, 20.0, true), 5);
+        // Sin dibujar aún (alto 0) no hay vista que conservar.
+        assert_eq!(view_row(7, 100.0, 0.0, true), 7);
+        // La fila 7 estaba a 7*20-100 = 40 px; si pasa a ser la 12, el desplazamiento la
+        // deja otra vez a 40 px: 12*20-40 = 200.
+        assert_eq!(kept_offset(7, 12, 20.0, 100.0), 200.0);
+        // Nunca por encima del principio.
+        assert_eq!(kept_offset(7, 1, 20.0, 100.0), 0.0);
+    }
+
+    /// `dos_archivos` con un archivo nuevo delante (añade 5 filas por encima de a.rs).
+    fn con_uno_delante() -> Diff {
+        diff(vec![
+            file("0.rs", vec![hunk(1)]),
+            file("a.rs", vec![hunk(5), hunk(60)]),
+            file("b.rs", vec![hunk(1)]),
+        ])
+    }
+
+    #[test]
+    fn un_diff_nuevo_no_mueve_la_linea_elegida_en_pantalla() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.row_h = 20.0;
+        s.sel = 8; // a.rs, línea 61, a 8*20-60 = 100 px
+        s.offset = 60.0;
+        let nuevo = con_uno_delante();
+        s.replace(Some(&d), &nuevo);
+        assert_eq!(s.sel, 13);
+        assert_eq!(s.anchor(&nuevo), Some(("a.rs".to_string(), 61)));
+        // 13*20 - 100 = 160: la línea sigue a 100 px del borde de arriba.
+        assert_eq!(s.pending_offset, Some(160.0));
+    }
+
+    #[test]
+    fn tras_la_rueda_se_ancla_la_primera_visible() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.row_h = 20.0;
+        s.sel = 0; // la elegida quedó arriba, fuera de la vista
+        s.offset = 125.0; // primera visible: la 6 (tramo del bloque 1 de a.rs), a -5 px
+        s.wheel = true;
+        let nuevo = con_uno_delante();
+        s.replace(Some(&d), &nuevo);
+        // La elegida sigue siendo la cabecera de a.rs (ahora la fila 5)…
+        let k = s.sel;
+        assert_eq!(s.rows(&nuevo)[k], Row::File(1));
+        // …y la vista se ancla al tramo, que pasa a la fila 11: 11*20 + 5 = 225.
+        assert!(matches!(
+            s.rows(&nuevo)[11],
+            Row::Gap {
+                file: 1,
+                hunk: 1,
+                ..
+            }
+        ));
+        assert_eq!(s.pending_offset, Some(225.0));
+    }
+
+    #[test]
+    fn primer_diff_sin_vista_que_conservar() {
+        let mut s = State::default();
+        s.replace(None, &dos_archivos());
+        assert_eq!(s.sel, 0);
+        assert_eq!(s.pending_offset, None);
     }
 
     #[test]
