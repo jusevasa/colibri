@@ -106,6 +106,12 @@ pub enum Overlay {
         query: String,
         sel: usize,
     },
+    /// Uso de los agentes (⌘⇧U), a toda la ventana: `period` es el índice en
+    /// `dashboard::PERIODS` y `agent`, el agente elegido para ver solo lo suyo.
+    Usage {
+        period: usize,
+        agent: Option<crate::usage::Agent>,
+    },
     /// Desplegable de una caja del prompt: lo que ofrece está en `App::picks`.
     Picker {
         query: String,
@@ -253,7 +259,7 @@ fn ago(at: u64) -> String {
     (i18n::t().overlay.ago)(now.saturating_sub(at))
 }
 
-fn pressed(ctx: &egui::Context, key: Key) -> bool {
+pub(crate) fn pressed(ctx: &egui::Context, key: Key) -> bool {
     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key))
 }
 
@@ -287,7 +293,7 @@ fn type_into(ctx: &egui::Context, text: &mut String) -> bool {
 /// Cuánto se ve ya un cuadro que acaba de aparecer, de 0 a 1: el fundido de entrada que egui
 /// da a sus `Area` (`animation_time`, curva `quadratic_out`), para que lo que va con él (el
 /// fondo atenuado) lo siga. Mientras dura, el pintor va en modo fluido.
-fn fade_in(ctx: &egui::Context, area: Id) -> f32 {
+pub(crate) fn fade_in(ctx: &egui::Context, area: Id) -> f32 {
     let Some(since) = egui::AreaState::load(ctx, area).and_then(|s| s.last_became_visible_at)
     else {
         return 1.0;
@@ -375,10 +381,10 @@ impl App {
         if self.w.overlay == Overlay::None {
             return;
         }
-        let sessions = |o: &Overlay| matches!(o, Overlay::Sessions { .. });
+        let sessions = |o: &Overlay| matches!(o, Overlay::Sessions { .. } | Overlay::Usage { .. });
         let was_sessions = sessions(&self.w.overlay);
         self.overlay_dispatch(ctx);
-        // `logic()` apaga el hilo de las sesiones en la pasada siguiente: que la haya.
+        // `logic()` apaga el hilo de las sesiones (o del uso) en la pasada siguiente: que la haya.
         if was_sessions && !sessions(&self.w.overlay) {
             ctx.request_repaint();
         }
@@ -397,6 +403,7 @@ impl App {
             Overlay::History { sel, original } => self.history_ui(ctx, sel, original),
             Overlay::Picker { query, sel } => self.picker_ui(ctx, query, sel),
             Overlay::Sessions { query, sel } => self.sessions_ui(ctx, query, sel),
+            Overlay::Usage { period, agent } => self.usage_ui(ctx, period, agent),
             Overlay::Complete {
                 target,
                 items,
@@ -1305,6 +1312,7 @@ impl App {
             (o.close_window, Cmd::CloseWindow),
             (o.reopen_closed, Cmd::ReopenClosed),
             (o.claude_sessions, Cmd::ClaudeSessions),
+            (o.agent_usage, Cmd::AgentUsage),
             (o.next_tab, Cmd::NextTab),
             (o.prev_tab, Cmd::PrevTab),
             (o.move_tab_left, Cmd::MoveTabLeft),

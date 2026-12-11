@@ -1,0 +1,130 @@
+//! Cuadro de uso de los agentes (`dashboard.rs`, ⌘⇧U).
+
+pub struct T {
+    pub title: &'static str,
+    /// Botones de periodo: 7, 30 y 90 días, y todo.
+    pub days: fn(u32) -> String,
+    pub all: &'static str,
+    pub loading: &'static str,
+    pub empty: &'static str,
+    // Tarjetas.
+    pub input: &'static str,
+    pub output: &'static str,
+    pub tasks: &'static str,
+    pub agent_time: &'static str,
+    /// «98 % desde caché».
+    pub from_cache: fn(u64) -> String,
+    /// «22,9K por respuesta».
+    pub per_turn: fn(&str) -> String,
+    /// «2.674 respuestas».
+    pub turns: fn(&str) -> String,
+    /// «hasta 10 a la vez».
+    pub at_once: fn(u32) -> String,
+    /// Cambio respecto al periodo anterior: «↑ 12 % vs antes».
+    pub change: fn(i64) -> String,
+    pub no_before: &'static str,
+    // Apartados.
+    pub by_day: &'static str,
+    /// «29 de 30 días con agentes · 402M/día».
+    pub by_day_note: fn(usize, usize, &str) -> String,
+    pub input_short: &'static str,
+    pub output_short: &'static str,
+    pub when: &'static str,
+    /// «más actividad: sáb 18 h».
+    pub busiest: fn(&str, usize) -> String,
+    /// Días de la semana, de lunes a domingo, en tres letras.
+    pub weekdays: [&'static str; 7],
+    pub models: &'static str,
+    pub agents: &'static str,
+    pub col_input: &'static str,
+    pub col_output: &'static str,
+    pub col_turns: &'static str,
+    pub col_time: &'static str,
+    /// «y 3 más».
+    pub more: fn(usize) -> String,
+    pub agents_hint: &'static str,
+    /// Aviso con un agente elegido: «Solo Codex · clic para ver todos».
+    pub only: fn(&str) -> String,
+    pub no_tokens: &'static str,
+    pub keys: &'static str,
+}
+
+pub const ES: T = T {
+    title: "Uso de agentes",
+    days: |n| format!("{n} días"),
+    all: "Todo",
+    loading: "Leyendo las sesiones de los agentes…",
+    empty: "No hay sesiones de Claude Code ni de Codex en este periodo.",
+    input: "Tokens de entrada",
+    output: "Tokens de salida",
+    tasks: "Tareas",
+    agent_time: "Tiempo de agentes",
+    from_cache: |p| format!("{p} % desde caché"),
+    per_turn: |n| format!("{n} por respuesta"),
+    turns: |n| format!("{n} respuestas"),
+    at_once: |n| format!("hasta {n} a la vez"),
+    change: |p| match p {
+        0 => "= igual que antes".into(),
+        p if p > 0 => format!("↑ {p} % vs antes"),
+        p => format!("↓ {} % vs antes", -p),
+    },
+    no_before: "sin periodo anterior",
+    by_day: "Tokens por día",
+    by_day_note: |with, of, per_day| format!("{with} de {of} días con agentes · {per_day}/día"),
+    input_short: "entrada",
+    output_short: "salida",
+    when: "Cuándo trabajan",
+    busiest: |day, h| format!("más actividad: {day} {h} h"),
+    weekdays: ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
+    models: "Modelos",
+    agents: "Agentes",
+    col_input: "entrada",
+    col_output: "salida",
+    col_turns: "respuestas",
+    col_time: "tiempo",
+    more: |n| format!("y {n} más"),
+    agents_hint: "clic en uno para ver solo su uso",
+    only: |name| format!("Solo {name} · clic para ver todos"),
+    no_tokens: "Codex no guarda tokens en estas sesiones",
+    keys: "← → periodo · esc cerrar",
+};
+
+pub const EN: T = T {
+    title: "Agent usage",
+    days: |n| format!("{n} days"),
+    all: "All",
+    loading: "Reading agent sessions…",
+    empty: "No Claude Code or Codex sessions in this period.",
+    input: "Input tokens",
+    output: "Output tokens",
+    tasks: "Tasks",
+    agent_time: "Agent time",
+    from_cache: |p| format!("{p}% from cache"),
+    per_turn: |n| format!("{n} per turn"),
+    turns: |n| format!("{n} turns"),
+    at_once: |n| format!("up to {n} at once"),
+    change: |p| match p {
+        0 => "= same as before".into(),
+        p if p > 0 => format!("↑ {p}% from before"),
+        p => format!("↓ {}% from before", -p),
+    },
+    no_before: "no previous period",
+    by_day: "Tokens by day",
+    by_day_note: |with, of, per_day| format!("{with} of {of} days with agents · {per_day}/day"),
+    input_short: "input",
+    output_short: "output",
+    when: "When they work",
+    busiest: |day, h| format!("most active: {day} {h}h"),
+    weekdays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+    models: "Models",
+    agents: "Agents",
+    col_input: "input",
+    col_output: "output",
+    col_turns: "turns",
+    col_time: "time",
+    more: |n| format!("{n} more"),
+    agents_hint: "click one to see only its usage",
+    only: |name| format!("Only {name} · click to see all"),
+    no_tokens: "Codex keeps no tokens in these sessions",
+    keys: "← → period · esc close",
+};

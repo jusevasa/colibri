@@ -97,6 +97,8 @@ pub struct Keys {
     pub reopen_closed: String,
     /// Cuadro para retomar una sesión pasada de Claude Code.
     pub claude_sessions: String,
+    /// Cuadro con el uso de los agentes (tokens, tareas, tiempo).
+    pub agent_usage: String,
     pub next_tab: String,
     pub prev_tab: String,
     /// Cambia la pestaña activa de posición.
@@ -238,6 +240,7 @@ impl Default for Keys {
             close_window: "cmd+shift+w".into(),
             reopen_closed: "cmd+shift+t".into(),
             claude_sessions: "cmd+o".into(),
+            agent_usage: "cmd+shift+u".into(),
             next_tab: "cmd+alt+right".into(),
             prev_tab: "cmd+alt+left".into(),
             move_tab_left: "cmd+shift+left".into(),

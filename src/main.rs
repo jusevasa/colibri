@@ -8,6 +8,7 @@ mod claude;
 mod clip;
 mod complete;
 mod config;
+mod dashboard;
 mod debug;
 mod disk;
 mod drag;
@@ -32,6 +33,7 @@ mod specs;
 mod state;
 mod switch;
 mod updates;
+mod usage;
 mod view;
 
 use config::{Config, Palette, Shortcut};
@@ -139,6 +141,8 @@ pub enum Cmd {
     ReopenClosed,
     /// Cuadro para retomar una sesión pasada de Claude Code.
     ClaudeSessions,
+    /// Cuadro con el uso de los agentes.
+    AgentUsage,
     NextTab,
     PrevTab,
     MoveTabLeft,
@@ -180,6 +184,7 @@ impl Keys {
             (Cmd::CloseWindow, &k.close_window),
             (Cmd::ReopenClosed, &k.reopen_closed),
             (Cmd::ClaudeSessions, &k.claude_sessions),
+            (Cmd::AgentUsage, &k.agent_usage),
             (Cmd::NextTab, &k.next_tab),
             (Cmd::PrevTab, &k.prev_tab),
             (Cmd::MoveTabLeft, &k.move_tab_left),
@@ -275,6 +280,9 @@ struct App {
     recent: recent::Scanner,
     /// Filas del cuadro, con estado y grupo ya calculados; `None` hasta la primera lectura.
     recent_rows: Option<Vec<recent::Row>>,
+    /// Uso de los agentes (⌘⇧U): el hilo que lo lee y el último resumen calculado.
+    usage: usage::Scanner,
+    usage_summary: Option<dashboard::Cached>,
     script: Option<debug::Script>,
     state_path: Option<std::path::PathBuf>,
     saved: state::Saved,
@@ -487,6 +495,8 @@ impl App {
             show_other_ports: false,
             recent: recent::Scanner::start(),
             recent_rows: None,
+            usage: usage::Scanner::start(),
+            usage_summary: None,
             state_path: state::path(script.is_some()),
             script,
             saved: state::Saved::default(),
@@ -655,6 +665,7 @@ impl App {
                     cmd(m.close_window, Cmd::CloseWindow),
                     cmd(m.reopen_closed, Cmd::ReopenClosed),
                     cmd(m.claude_sessions, Cmd::ClaudeSessions),
+                    cmd(m.agent_usage, Cmd::AgentUsage),
                     Entry::Separator,
                     cmd(m.rename_tab, Cmd::RenameTab),
                 ],
@@ -1577,6 +1588,21 @@ impl App {
                 // `logic()` enciende o apaga el hilo según lo que quede abierto.
                 ctx.request_repaint();
             }
+            Cmd::AgentUsage => {
+                if matches!(self.w.overlay, overlay::Overlay::Usage { .. }) {
+                    self.w.overlay = overlay::Overlay::None;
+                } else {
+                    if !matches!(self.w.overlay, overlay::Overlay::None) {
+                        self.cancel_overlay();
+                    }
+                    self.usage.switch.set(true);
+                    self.w.overlay = overlay::Overlay::Usage {
+                        period: dashboard::DEFAULT_PERIOD,
+                        agent: None,
+                    };
+                }
+                ctx.request_repaint();
+            }
             Cmd::NextTab if n > 0 => self.select((self.w.active + 1) % n),
             Cmd::PrevTab if n > 0 => self.select((self.w.active + n - 1) % n),
             Cmd::NextTab | Cmd::PrevTab => {}
@@ -1750,6 +1776,7 @@ impl App {
                         "prefs" => Cmd::Prefs,
                         "history" => Cmd::History,
                         "sessions" => Cmd::ClaudeSessions,
+                        "usage" => Cmd::AgentUsage,
                         "branches" | "dirs" => {
                             let at = self
                                 .w
@@ -3330,6 +3357,14 @@ impl shell::App for App {
                     w.ctx.request_repaint();
                 }
             }
+        }
+        // El del uso, igual: solo con su cuadro abierto. Cerrado, se olvida el resumen.
+        let usage_open = self
+            .windows()
+            .any(|w| matches!(w.overlay, overlay::Overlay::Usage { .. }));
+        self.usage.switch.set(usage_open);
+        if !usage_open {
+            self.usage_summary = None;
         }
         self.monitor.switch.set(self.show_procs);
         // «Buscar actualizaciones»: apagada, el hilo no mira y el aviso desaparece. El hilo

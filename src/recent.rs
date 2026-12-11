@@ -34,7 +34,7 @@ fn has(line: &[u8], needle: &[u8]) -> bool {
 
 /// Texto del mensaje de una línea `user` si es escrito por la persona: ni subagente, ni meta,
 /// ni solo resultados de herramientas, ni órdenes (`<command-name>`…).
-fn user_text(v: &Value) -> Option<String> {
+pub fn user_text(v: &Value) -> Option<String> {
     if v.get("type")?.as_str()? != "user" {
         return None;
     }
