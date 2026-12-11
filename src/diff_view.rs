@@ -4,6 +4,7 @@
 
 use crate::config::Palette;
 use crate::diff::{self, Diff, File, Hunk, Kind, Loaded, Stage, Status};
+use crate::highlight::Span;
 use crate::i18n;
 use egui::{Align2, Color32, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -693,6 +694,46 @@ fn clipped(
     ui.ctx().fonts_mut(|f| f.layout_job(job))
 }
 
+/// Una línea de código como un solo `LayoutJob`: los tramos resaltados (`spans`, bytes de la
+/// línea entera) con `pal.ansi[clase]` y el resto con `pal.fg`; los tabuladores, a cuatro
+/// espacios. Los tramos se recortan a lo que queda de una línea cortada a `MAX_LINE_CHARS`
+/// (el «…» sale sin color) y se saltan los que no caen en límites de carácter: el texto de un
+/// tramo abierto se lee después que el resaltado y el archivo pudo cambiar entretanto.
+fn colored(text: &str, spans: &[Span], font: &FontId, pal: &Palette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let limit = text
+        .char_indices()
+        .nth(diff::MAX_LINE_CHARS)
+        .map_or(text.len(), |(i, _)| i);
+    let mut push = |from: usize, to: usize, color: Color32| {
+        if from < to {
+            let piece = &text[from..to];
+            let format = egui::TextFormat::simple(font.clone(), color);
+            if piece.contains('\t') {
+                job.append(&piece.replace('\t', "    "), 0.0, format);
+            } else {
+                job.append(piece, 0.0, format);
+            }
+        }
+    };
+    let mut at = 0;
+    for s in spans {
+        let (start, end) = ((s.start as usize).min(limit), (s.end as usize).min(limit));
+        if start < at
+            || start >= end
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            continue;
+        }
+        push(at, start, pal.fg);
+        push(start, end, pal.ansi[s.class.ansi() as usize]);
+        at = end;
+    }
+    push(at, text.len(), pal.fg);
+    job
+}
+
 /// Teclas del panel con el foco: las consume para que no lleguen a la terminal.
 fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) -> Action {
     let none = Modifiers::NONE;
@@ -1207,7 +1248,12 @@ fn draw_row(
     let text_x = sign_x + 2.0 * cw;
     let text_w = rect.right() - 8.0 - text_x;
     let dot_font = FontId::proportional((font.size * 0.55).round());
-    let line = |num: Option<u32>, sign: &str, text: &str, color: Option<Color32>, staged: bool| {
+    let line = |num: Option<u32>,
+                sign: &str,
+                text: &str,
+                color: Option<Color32>,
+                staged: bool,
+                spans: &[Span]| {
         if let Some(c) = color {
             p.rect_filled(rect, 0.0, c.gamma_multiply(0.12));
         }
@@ -1246,7 +1292,9 @@ fn draw_row(
                 c,
             );
         }
-        let g = clipped(ui, text.replace('\t', "    "), font, pal.fg, text_w);
+        let mut job = colored(text, spans, font, pal);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(text_w.max(1.0));
+        let g = ui.ctx().fonts_mut(|f| f.layout_job(job));
         p.galley(Pos2::new(text_x, cy - g.size().y / 2.0), g, pal.fg);
     };
     match row {
@@ -1319,12 +1367,37 @@ fn draw_row(
                 Kind::Removed => ("\u{2212}", Some(pal.ansi[1])),
                 Kind::Context => ("", None),
             };
-            let staged = l.kind != Kind::Context && d.files[file].line_staged(hunk, k);
-            line(l.new, sign, &l.text, color, staged);
+            let f = &d.files[file];
+            let staged = l.kind != Kind::Context && f.line_staged(hunk, k);
+            // Las quitadas, del lado viejo; las demás, del nuevo.
+            let spans = f.hl.as_ref().and_then(|hl| match (l.kind, l.old, l.new) {
+                (Kind::Removed, Some(n), _) => hl.old.get((n as usize).checked_sub(1)?),
+                (_, _, Some(n)) => hl.new.get((n as usize).checked_sub(1)?),
+                _ => None,
+            });
+            line(
+                l.new,
+                sign,
+                &l.text,
+                color,
+                staged,
+                spans.map_or(&[], Vec::as_slice),
+            );
         }
         Row::Shown { file, new } => {
             let text = state.gap_text(d, file, new);
-            line(Some(new), "", &text, None, false);
+            let spans = d.files[file]
+                .hl
+                .as_ref()
+                .and_then(|hl| hl.new.get((new as usize).checked_sub(1)?));
+            line(
+                Some(new),
+                "",
+                &text,
+                None,
+                false,
+                spans.map_or(&[], Vec::as_slice),
+            );
         }
         Row::Gap { file, hunk, lines } => {
             if selected {
@@ -1398,6 +1471,7 @@ mod tests {
             hunks,
             index: Default::default(),
             conflict: false,
+            hl: None,
         }
     }
 
@@ -2189,5 +2263,60 @@ mod tests {
         assert_eq!(fit_hints(text, cabe(12)), "esc volver");
         // Ni esa cabe: se queda (la recorta quien dibuja).
         assert_eq!(fit_hints(text, cabe(3)), "esc volver");
+    }
+
+    #[test]
+    fn colored_pinta_tramos_con_tabuladores_y_recorta() {
+        use crate::highlight::Class;
+        let pal = crate::config::Palette::new(&crate::config::Config::default().theme);
+        let font = FontId::monospace(13.0);
+        let sp = |start, end, class| Span { start, end, class };
+        let tramos = |job: &egui::text::LayoutJob| -> Vec<(String, Color32)> {
+            job.sections
+                .iter()
+                .map(|s| {
+                    (
+                        job.text[s.byte_range.start.0..s.byte_range.end.0].to_string(),
+                        s.format.color,
+                    )
+                })
+                .collect()
+        };
+        // Tabulador dentro y fuera de un tramo; uno que no cae en límite de carácter se salta.
+        let job = colored(
+            "\tlet á = \"x\"",
+            &[
+                sp(1, 4, Class::Keyword),
+                sp(6, 7, Class::Constant),
+                sp(10, 13, Class::String),
+            ],
+            &font,
+            &pal,
+        );
+        assert_eq!(job.text, "    let á = \"x\"");
+        assert_eq!(
+            tramos(&job),
+            vec![
+                ("    ".into(), pal.fg),
+                ("let".into(), pal.ansi[5]),
+                (" á = ".into(), pal.fg),
+                ("\"x\"".into(), pal.ansi[2]),
+            ]
+        );
+        // Línea cortada: el tramo no colorea el «…».
+        let largo = format!("{}\u{2026}", "a".repeat(diff::MAX_LINE_CHARS));
+        let job = colored(&largo, &[sp(0, 5000, Class::Comment)], &font, &pal);
+        assert_eq!(
+            tramos(&job),
+            vec![
+                ("a".repeat(diff::MAX_LINE_CHARS), pal.ansi[8]),
+                ("\u{2026}".into(), pal.fg),
+            ]
+        );
+        // Sin tramos, una sola sección con el color de siempre.
+        assert_eq!(
+            tramos(&colored("x", &[], &font, &pal)),
+            vec![("x".into(), pal.fg)]
+        );
     }
 }

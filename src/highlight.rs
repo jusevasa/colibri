@@ -27,10 +27,6 @@ pub enum Class {
 
 impl Class {
     /// Índice en `pal.ansi`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "lo usa el diff en la tarea siguiente")
-    )]
     pub fn ansi(self) -> u8 {
         match self {
             Class::Keyword => 5,
@@ -115,10 +111,6 @@ const NOMBRES: &[(&str, Class)] = &[
 
 /// Lengua por la ruta: nombres conocidos sin extensión y, si no, la extensión.
 /// Sin gramática (`Makefile`, `a.xyz`), `None`: texto plano.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "lo usa el diff en la tarea siguiente")
-)]
 pub fn lang_for(path: &str) -> Option<Lang> {
     let nombre = path.rsplit('/').next().unwrap_or(path);
     let id = match nombre {
@@ -340,10 +332,6 @@ thread_local! {
 
 /// Tramos por línea (índice 0 = línea 1), tantas líneas como `text.lines()`. Sin errores:
 /// si tree-sitter falla, vacío (quien lo use mira con `get`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "lo usa el diff en la tarea siguiente")
-)]
 pub fn spans(lang: &Lang, text: &str) -> Vec<Vec<Span>> {
     let Some(config) = config(lang.0) else {
         return Vec::new();

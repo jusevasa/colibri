@@ -2,6 +2,7 @@
 //! árbol vacío si el repo aún no tiene commits) más los archivos sin seguir, leídos con el
 //! `git` del sistema. Aquí solo hay datos: ni dibujo ni estado de la interfaz.
 
+use crate::highlight;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +26,11 @@ pub const MAX_LINE_CHARS: usize = 2_000;
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// Un NUL en estos primeros bytes delata un archivo binario.
 const BINARY_SNIFF: usize = 8 * 1024;
+/// Un lado (nuevo o viejo) con más texto que esto no se resalta: un archivo minificado de una
+/// sola línea costaría mucho y casi no se vería (las líneas se cortan a `MAX_LINE_CHARS`).
+const MAX_HIGHLIGHT: usize = 512 * 1024;
+/// Hilos que resaltan a la vez, como mucho.
+const HIGHLIGHT_THREADS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -81,6 +87,21 @@ pub struct File {
     /// Sin fusionar (un conflicto de `merge`, `rebase`, `stash pop`…): el índice tiene sus
     /// etapas y no un contenido, así que ni marcas ni `s` (que lo resolvería en silencio).
     pub conflict: bool,
+    /// Resaltado de sintaxis (`highlight`); None = texto plano.
+    pub hl: Option<Arc<Highlights>>,
+}
+
+/// Tramos resaltados de un archivo, por línea: `new[n - 1]` es la línea nueva n (del archivo
+/// entero en el disco: sirve a las añadidas, al contexto y a los tramos que se abren) y
+/// `old[n - 1]` la vieja n (de `HEAD`; vacío si no hay quitadas). Un lado que no se resaltó
+/// queda vacío; se lee siempre con `get`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Highlights {
+    pub new: Vec<Vec<highlight::Span>>,
+    pub old: Vec<Vec<highlight::Span>>,
+    /// Hash de la ruta y de los dos textos: si en el diff siguiente da lo mismo, se reutiliza
+    /// este `Arc` sin volver a resaltar.
+    key: u64,
 }
 
 /// Un bloque de un diff -U0, crudo: su cabecera `@@` y sus líneas, tal como las dio git.
@@ -365,6 +386,7 @@ fn blank(path: String) -> File {
         hunks: Vec::new(),
         index: Index::default(),
         conflict: false,
+        hl: None,
     }
 }
 
@@ -697,6 +719,211 @@ pub fn load(dir: &Path) -> Option<Diff> {
         }
     }
     Some(Diff { root, files })
+}
+
+/// Contenido de varios objetos de git (`HEAD:ruta`…) con un solo `git cat-file --batch`, en
+/// el mismo orden; None = no existe o no es un blob. Los nombres no pueden llevar saltos de
+/// línea (`--batch` lee uno por línea): quien llama los deja fuera.
+fn blobs(root: &Path, names: &[String]) -> Vec<Option<Vec<u8>>> {
+    use std::io::{Read, Write};
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let child = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return vec![None; names.len()];
+    };
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return vec![None; names.len()];
+    };
+    let mut out = Vec::new();
+    // Se escribe en otro hilo mientras se lee: con muchos nombres, git llenaría la tubería de
+    // salida esperando a que se lea y aquí se esperaría a que lea la de entrada.
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut list = String::new();
+            for n in names {
+                list.push_str(n);
+                list.push('\n');
+            }
+            let _ = stdin.write_all(list.as_bytes());
+        });
+        let _ = stdout.read_to_end(&mut out);
+    });
+    let _ = child.wait();
+    let mut pos = 0;
+    names
+        .iter()
+        .map(|_| {
+            let end = pos + out.get(pos..)?.iter().position(|b| *b == b'\n')?;
+            let header = std::str::from_utf8(&out[pos..end]).ok()?;
+            pos = end + 1;
+            // `<oid> <tipo> <tamaño>`, o `<nombre> missing` (el nombre puede llevar espacios,
+            // pero entonces son más de tres palabras o la última no es un número).
+            let parts: Vec<&str> = header.split(' ').collect();
+            let [oid, kind, size] = parts[..] else {
+                return None;
+            };
+            if !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let size: usize = size.parse().ok()?;
+            let body = out.get(pos..pos + size)?.to_vec();
+            pos += size + 1;
+            (kind == "blob").then_some(body)
+        })
+        .collect()
+}
+
+/// Texto de un lado para resaltar: None si no se puede (o no merece la pena) resaltar el
+/// archivo entero; `Some("")` si solo este lado se queda sin resaltar.
+fn side(bytes: Option<Vec<u8>>) -> Option<String> {
+    let Some(bytes) = bytes else {
+        return Some(String::new());
+    };
+    if bytes[..bytes.len().min(BINARY_SNIFF)].contains(&0) {
+        return None;
+    }
+    if bytes.len() > MAX_HIGHLIGHT {
+        return Some(String::new());
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (text.lines().count() <= BIG_LINES).then_some(text)
+}
+
+/// Un archivo por resaltar: su índice, su lengua, sus dos textos y su clave.
+struct Job {
+    file: usize,
+    lang: highlight::Lang,
+    new: String,
+    old: String,
+    key: u64,
+}
+
+/// Resalta la sintaxis de los archivos del diff (`File::hl`), en el hilo del diff y nunca en
+/// el de la interfaz: el lado nuevo, el archivo entero desde el disco; el viejo, solo si hay
+/// líneas quitadas, desde `HEAD` con un único `git cat-file --batch` para todos. Un archivo
+/// cuyos textos dan la misma clave que en `prev` (el diff anterior de la carpeta) reutiliza
+/// su `Arc` sin resaltar de nuevo. No se resaltan los binarios, los grandes (`big`), los sin
+/// leer, los `heavy`, los de más de `BIG_LINES` líneas ni los que no tienen gramática; un lado
+/// de más de `MAX_HIGHLIGHT` bytes se queda sin resaltar.
+pub fn highlight(diff: &mut Diff, prev: Option<&Diff>) {
+    use std::hash::{Hash, Hasher};
+    let before: std::collections::HashMap<&str, &Arc<Highlights>> = prev
+        .filter(|p| p.root == diff.root)
+        .map(|p| {
+            p.files
+                .iter()
+                .filter_map(|f| Some((f.path.as_str(), f.hl.as_ref()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Primero, qué archivos y su lado nuevo; los viejos se piden después todos juntos.
+    let mut todo = Vec::new();
+    let mut names = Vec::new();
+    for (i, f) in diff.files.iter().enumerate() {
+        if f.binary || f.big || f.unread || f.heavy || f.hunks.is_empty() {
+            continue;
+        }
+        let Some(lang) = highlight::lang_for(&f.path) else {
+            continue;
+        };
+        let new = if f.status == Status::Deleted {
+            Some(String::new())
+        } else {
+            side(std::fs::read(diff.root.join(&f.path)).ok())
+        };
+        let Some(new) = new else {
+            continue;
+        };
+        let from = match &f.status {
+            Status::Renamed { from } => from,
+            _ => &f.path,
+        };
+        let old = (f.removed > 0 && !from.contains('\n')).then(|| {
+            names.push(format!("HEAD:{from}"));
+            names.len() - 1
+        });
+        todo.push((i, lang, new, old));
+    }
+    let mut olds: Vec<Option<Vec<u8>>> = blobs(&diff.root, &names);
+    let mut jobs = Vec::new();
+    for (i, lang, new, old) in todo {
+        let old = match old {
+            Some(k) => match side(olds.get_mut(k).and_then(Option::take)) {
+                Some(t) => t,
+                None => continue,
+            },
+            None => String::new(),
+        };
+        let f = &mut diff.files[i];
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&f.path, &new, &old).hash(&mut h);
+        let key = h.finish();
+        match before.get(f.path.as_str()) {
+            Some(hl) if hl.key == key => f.hl = Some(Arc::clone(hl)),
+            _ => jobs.push(Job {
+                file: i,
+                lang,
+                new,
+                old,
+                key,
+            }),
+        }
+    }
+    for (i, hl) in run_jobs(jobs) {
+        diff.files[i].hl = (!hl.new.is_empty() || !hl.old.is_empty()).then(|| Arc::new(hl));
+    }
+}
+
+/// Resalta los archivos en unos pocos hilos que acaban aquí mismo (cada uno con su
+/// `Highlighter`; las gramáticas se comparten): con 40 archivos de 1.000 líneas, en serie
+/// serían cientos de milisegundos.
+fn run_jobs(jobs: Vec<Job>) -> Vec<(usize, Highlights)> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(HIGHLIGHT_THREADS)
+        .min(jobs.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = |jobs: &[Job]| {
+        let mut done = Vec::new();
+        while let Some(j) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let side = |t: &str| {
+                if t.is_empty() {
+                    Vec::new()
+                } else {
+                    highlight::spans(&j.lang, t)
+                }
+            };
+            let hl = Highlights {
+                new: side(&j.new),
+                old: side(&j.old),
+                key: j.key,
+            };
+            done.push((j.file, hl));
+        }
+        done
+    };
+    if threads <= 1 {
+        return work(&jobs);
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads).map(|_| s.spawn(|| work(&jobs))).collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
 }
 
 /// Un `git diff -U0`: sus archivos por ruta y las rutas sin fusionar.
@@ -1069,7 +1296,16 @@ impl Watch {
                     (self.result.clone(), self.running.clone(), cwd.to_path_buf());
                 let serial = LAUNCHED.fetch_add(1, Ordering::Relaxed) + 1;
                 std::thread::spawn(move || {
-                    let diff = load(&dir).map(Arc::new);
+                    // El diff anterior de la misma carpeta: lo que no cambió no se resalta otra vez.
+                    let prev = {
+                        let r = result.lock().unwrap();
+                        if r.0 == dir { r.2.clone() } else { None }
+                    };
+                    let diff = load(&dir).map(|mut d| {
+                        highlight(&mut d, prev.as_deref());
+                        Arc::new(d)
+                    });
+                    drop(prev);
                     {
                         let mut r = result.lock().unwrap();
                         // Un resultado igual al anterior no sube la versión: la interfaz no
@@ -2203,5 +2439,200 @@ index 1111111..2222222 100644
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("no llegó el diff pedido después");
+    }
+
+    /// Clases de los tramos de una línea, con su texto.
+    fn clases(linea: &str, tramos: &[highlight::Span]) -> Vec<(String, highlight::Class)> {
+        tramos
+            .iter()
+            .map(|s| (linea[s.start as usize..s.end as usize].to_string(), s.class))
+            .collect()
+    }
+
+    #[test]
+    fn resalta_lado_nuevo_y_viejo() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.rs"), "fn a() {\n    let x = 1;\n}\n").unwrap();
+        commit_all(&dir);
+        std::fs::write(dir.join("a.rs"), "fn a() {\n    let y = \"dos\";\n}\n").unwrap();
+        let mut d = load(&dir).unwrap();
+        highlight(&mut d, None);
+        let f = archivo(&d, "a.rs");
+        let hl = f.hl.as_ref().expect("un .rs modificado se resalta");
+        let lineas = &f.hunks[0].lines;
+        let nueva = lineas.iter().find(|l| l.kind == Kind::Added).unwrap();
+        let vieja = lineas.iter().find(|l| l.kind == Kind::Removed).unwrap();
+        let n = nueva.new.unwrap() as usize;
+        let o = vieja.old.unwrap() as usize;
+        let c = clases(&nueva.text, &hl.new[n - 1]);
+        assert!(
+            c.contains(&("let".into(), highlight::Class::Keyword)),
+            "{c:?}"
+        );
+        assert!(
+            c.contains(&("\"dos\"".into(), highlight::Class::String)),
+            "{c:?}"
+        );
+        let c = clases(&vieja.text, &hl.old[o - 1]);
+        assert!(
+            c.contains(&("let".into(), highlight::Class::Keyword)),
+            "{c:?}"
+        );
+        assert!(
+            c.contains(&("1".into(), highlight::Class::Constant)),
+            "{c:?}"
+        );
+        // El contexto (la primera línea) sale del lado nuevo.
+        assert!(!hl.new[0].is_empty());
+    }
+
+    #[test]
+    fn borrado_se_resalta_desde_head() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(dir.join("otro.txt"), "x\n").unwrap();
+        commit_all(&dir);
+        std::fs::remove_file(dir.join("b.rs")).unwrap();
+        let mut d = load(&dir).unwrap();
+        highlight(&mut d, None);
+        let f = archivo(&d, "b.rs");
+        assert_eq!(f.status, Status::Deleted);
+        let hl = f.hl.as_ref().expect("un borrado se resalta desde HEAD");
+        assert!(hl.new.is_empty());
+        let c = clases("fn b() {}", &hl.old[0]);
+        assert!(
+            c.contains(&("fn".into(), highlight::Class::Keyword)),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn renombrado_lee_el_viejo_de_su_ruta() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        let cuerpo: String = (0..20).map(|i| format!("let v{i} = {i};\n")).collect();
+        std::fs::write(dir.join("viejo.rs"), &cuerpo).unwrap();
+        commit_all(&dir);
+        run(&dir, &["mv", "viejo.rs", "nuevo.rs"]);
+        std::fs::write(
+            dir.join("nuevo.rs"),
+            cuerpo.replace("let v3 = 3;", "let w = 3;"),
+        )
+        .unwrap();
+        let mut d = load(&dir).unwrap();
+        highlight(&mut d, None);
+        let f = archivo(&d, "nuevo.rs");
+        assert!(matches!(f.status, Status::Renamed { .. }), "{:?}", f.status);
+        let hl = f.hl.as_ref().unwrap();
+        let c = clases("let v3 = 3;", &hl.old[3]);
+        assert!(
+            c.contains(&("let".into(), highlight::Class::Keyword)),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn enorme_no_se_resalta() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        let cuerpo: String = (0..BIG_LINES + 10)
+            .map(|i| format!("let v{i} = {i};\n"))
+            .collect();
+        std::fs::write(dir.join("e.rs"), &cuerpo).unwrap();
+        commit_all(&dir);
+        std::fs::write(
+            dir.join("e.rs"),
+            cuerpo.replace("let v5 = 5;", "let w = 5;"),
+        )
+        .unwrap();
+        let mut d = load(&dir).unwrap();
+        highlight(&mut d, None);
+        let f = archivo(&d, "e.rs");
+        assert!(!f.big && !f.heavy);
+        assert!(f.hl.is_none());
+    }
+
+    #[test]
+    fn sin_gramatica_none() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.xyz"), "let x = 1;\n").unwrap();
+        commit_all(&dir);
+        std::fs::write(dir.join("a.xyz"), "let x = 2;\n").unwrap();
+        let mut d = load(&dir).unwrap();
+        highlight(&mut d, None);
+        assert!(archivo(&d, "a.xyz").hl.is_none());
+    }
+
+    #[test]
+    fn sin_cambios_reutiliza() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.rs"), "let x = 1;\n").unwrap();
+        std::fs::write(dir.join("b.ts"), "let y = 1;\n").unwrap();
+        commit_all(&dir);
+        std::fs::write(dir.join("a.rs"), "let x = 2;\n").unwrap();
+        std::fs::write(dir.join("b.ts"), "let y = 2;\n").unwrap();
+        let mut d1 = load(&dir).unwrap();
+        highlight(&mut d1, None);
+        let mut d2 = load(&dir).unwrap();
+        highlight(&mut d2, Some(&d1));
+        let hl = |d: &Diff, p: &str| archivo(d, p).hl.clone().unwrap();
+        assert!(Arc::ptr_eq(&hl(&d1, "a.rs"), &hl(&d2, "a.rs")));
+        assert!(Arc::ptr_eq(&hl(&d1, "b.ts"), &hl(&d2, "b.ts")));
+        // Igual al anterior: la versión del `Watch` no sube.
+        assert_eq!(d1, d2);
+        // Solo el que cambió se resalta de nuevo.
+        std::fs::write(dir.join("b.ts"), "let y = \"tres\";\n").unwrap();
+        let mut d3 = load(&dir).unwrap();
+        highlight(&mut d3, Some(&d2));
+        assert!(Arc::ptr_eq(&hl(&d2, "a.rs"), &hl(&d3, "a.rs")));
+        assert!(!Arc::ptr_eq(&hl(&d2, "b.ts"), &hl(&d3, "b.ts")));
+        assert_ne!(hl(&d2, "b.ts"), hl(&d3, "b.ts"));
+    }
+
+    #[test]
+    fn sin_seguir_se_resalta_y_el_watch_lo_trae() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("n.rs"), "fn n() {}\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut w = Watch::new();
+        w.get(&ctx, &dir, 1, true);
+        let (l, _) = esperar(&mut w, &ctx, &dir, 1);
+        let Loaded::Ready(d) = l else {
+            panic!("sin diff")
+        };
+        let hl = archivo(&d, "n.rs").hl.clone().expect("el hilo resalta");
+        assert!(hl.old.is_empty());
+        let c = clases("fn n() {}", &hl.new[0]);
+        assert!(
+            c.contains(&("fn".into(), highlight::Class::Keyword)),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn blobs_por_lotes() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a b.txt"), "uno\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "").unwrap();
+        commit_all(&dir);
+        let r = blobs(
+            &dir,
+            &[
+                "HEAD:a b.txt".into(),
+                "HEAD:no está blob 3".into(),
+                "HEAD:c.txt".into(),
+                "HEAD:".into(),
+            ],
+        );
+        assert_eq!(
+            r,
+            vec![Some(b"uno\n".to_vec()), None, Some(Vec::new()), None]
+        );
     }
 }
