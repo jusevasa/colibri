@@ -13,6 +13,9 @@ mod debug;
 // Se usa a partir del panel (tarea 5).
 #[allow(dead_code)]
 mod diff;
+// Se usa a partir del panel (tarea 5).
+#[allow(dead_code)]
+mod diff_view;
 mod disk;
 mod drag;
 mod git;
