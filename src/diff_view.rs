@@ -220,6 +220,11 @@ impl State {
         let view = view_row(self.sel, self.offset, self.row_h, self.wheel);
         self.rows(diff);
         self.parked = Some((self.anchor_at(diff, self.sel), self.anchor_at(diff, view)));
+        self.shed();
+    }
+
+    /// Suelta filas y texto leído de los tramos (lo pesado), sin tocar las anclas guardadas.
+    pub fn shed(&mut self) {
         self.rows = Vec::new();
         self.texts = HashMap::new();
         self.valid = false;

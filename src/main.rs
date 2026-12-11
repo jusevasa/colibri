@@ -1412,8 +1412,11 @@ impl App {
         if let Some(id) = self.w.diff_tab.take()
             && let Some(st) = self.diff_tabs.get_mut(&id)
         {
-            if let Some((_, _, d)) = &shown {
-                st.park(d);
+            match &shown {
+                Some((_, _, d)) => st.park(d),
+                // Sin diff a la vista (se dejó antes de que llegara): no hay anclas nuevas que
+                // tomar, se quedan las que hubiera, pero las filas y textos se sueltan igual.
+                None => st.shed(),
             }
             st.focus = false;
         }
@@ -1444,16 +1447,35 @@ impl App {
         }
     }
 
+    /// El panel de cambios de la pestaña activa ocupa el hueco de Puertos y Procesos (abierto
+    /// y no ampliado): abiertos o no, no se ven.
+    fn diff_covers_side(&self) -> bool {
+        self.diff_ref().is_some_and(|d| !d.full)
+    }
+
+    /// Puertos se ve (abierto y no tapado por el panel de cambios de la pestaña activa).
+    fn ports_visible(&self) -> bool {
+        self.show_ports && !self.diff_covers_side()
+    }
+
+    fn procs_visible(&self) -> bool {
+        self.show_procs && !self.diff_covers_side()
+    }
+
+    /// Alterna lo que se ve: con Puertos abierto pero tapado, lo muestra (cierra el panel de
+    /// cambios de la pestaña activa) en vez de cerrarlo sin que cambie nada a la vista.
     fn toggle_ports(&mut self) {
-        self.show_ports = !self.show_ports;
-        if self.show_ports {
+        let on = self.ports_visible();
+        self.show_ports = !on;
+        if !on {
             self.set_diff(false);
         }
     }
 
     fn toggle_procs(&mut self) {
-        self.show_procs = !self.show_procs;
-        if self.show_procs {
+        let on = self.procs_visible();
+        self.show_procs = !on;
+        if !on {
             self.set_diff(false);
         }
     }
@@ -1835,7 +1857,8 @@ impl App {
             Cmd::PrevAgent => self.step_agent(false),
             Cmd::JumpFinished => self.jump_finished(),
             Cmd::TogglePanel => {
-                let open = !(self.show_agents || self.show_ports || self.show_procs);
+                // Puertos o Procesos tapados por el panel de cambios cuentan como cerrados.
+                let open = !(self.show_agents || self.ports_visible() || self.procs_visible());
                 self.show_agents = open;
                 self.show_ports = open;
                 self.show_procs = false;
@@ -2639,9 +2662,11 @@ impl App {
             (ports_btn, Section::Ports, i18n::t().chrome.ports_hint),
         ] {
             let resp = ui.interact(rect, ui.scope_id().with(("section", hint)), Sense::click());
+            // Tapado por el panel de cambios de la pestaña activa cuenta como apagado: el botón
+            // no se enciende y un clic lo muestra (ver `toggle_ports`).
             let on = match section {
-                Section::Ports => self.show_ports,
-                Section::Processes => self.show_procs,
+                Section::Ports => self.ports_visible(),
+                Section::Processes => self.procs_visible(),
             };
             let p = ui.painter();
             if on {
@@ -3699,8 +3724,7 @@ impl shell::App for App {
         self.diff_follow();
         // El diff de la pestaña activa ocupa el hueco; Puertos y Procesos siguen abiertos
         // detrás y vuelven al dejarlo (en otra pestaña o ampliado).
-        let side =
-            (self.show_ports || self.show_procs) && !self.diff_ref().is_some_and(|d| !d.full);
+        let side = self.ports_visible() || self.procs_visible();
         if !self.show_procs || !side {
             self.w.search_focus = false;
         }
