@@ -103,6 +103,16 @@ pub struct T {
     pub rename_placeholder: &'static str,
     pub rename_keys: &'static str,
 
+    // Preguntas antes de perder o pisar cambios del panel de cambios.
+    /// «Hay cambios sin guardar en N archivos.»
+    pub ask_unsaved: fn(usize) -> String,
+    pub ask_changed: &'static str,
+    pub ask_save: &'static str,
+    pub ask_discard: &'static str,
+    pub ask_cancel: &'static str,
+    pub ask_overwrite: &'static str,
+    pub ask_keys: &'static str,
+
     // Historial de comandos.
     /// Hace cuánto se usó, a partir de los segundos transcurridos.
     pub ago: fn(u64) -> String,
@@ -191,6 +201,20 @@ fn lines_en(n: usize) -> String {
         "1 line".to_string()
     } else {
         format!("{n} lines")
+    }
+}
+
+fn ask_unsaved_es(n: usize) -> String {
+    match n {
+        1 => "Hay cambios sin guardar en 1 archivo.".into(),
+        n => format!("Hay cambios sin guardar en {n} archivos."),
+    }
+}
+
+fn ask_unsaved_en(n: usize) -> String {
+    match n {
+        1 => "There are unsaved changes in 1 file.".into(),
+        n => format!("There are unsaved changes in {n} files."),
     }
 }
 
@@ -318,6 +342,14 @@ pub const ES: T = T {
     rename_title: "Nombre de la pestaña",
     rename_placeholder: "automático (carpeta o agente)",
     rename_keys: "↩ guardar  ·  vacío = automático  ·  esc cancelar",
+
+    ask_unsaved: ask_unsaved_es,
+    ask_changed: "El archivo cambió fuera. ¿Sobrescribir o descartar tus cambios?",
+    ask_save: "Guardar",
+    ask_discard: "Descartar",
+    ask_cancel: "Cancelar",
+    ask_overwrite: "Sobrescribir",
+    ask_keys: "←→ elegir   ↩ aceptar   esc cancelar",
 
     ago: ago_es,
     of: of_es,
@@ -459,6 +491,14 @@ pub const EN: T = T {
     rename_title: "Tab name",
     rename_placeholder: "automatic (folder or agent)",
     rename_keys: "↩ save  ·  empty = automatic  ·  esc cancel",
+
+    ask_unsaved: ask_unsaved_en,
+    ask_changed: "The file changed on disk. Overwrite it or discard your changes?",
+    ask_save: "Save",
+    ask_discard: "Discard",
+    ask_cancel: "Cancel",
+    ask_overwrite: "Overwrite",
+    ask_keys: "←→ choose   ↩ accept   esc cancel",
 
     ago: ago_en,
     of: of_en,

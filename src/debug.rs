@@ -4,7 +4,7 @@
 //! `open palette|prefs|history|branches|dirs|sessions`, `key up|down|enter|esc|tab|paste`,
 //! `agents filter all|waiting|working`, `agents search <texto>`, `agents focus`, `agents folder`,
 //! `press <x> <y>`, `moveto <x> <y>`, `release <x> <y>`, `rclick <x> <y>`, `pref <id> <+1|-1>`, `cmd down|up`, `drop <ruta>`, `minimize`, `update`,
-//! `update available <versión> [brew]`, `update none`, `quit`.
+//! `update available <versión> [brew]`, `update none`, `answer save|discard|cancel|overwrite`, `quit`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -86,6 +86,10 @@ pub enum Step {
     Detach(usize, String),
     /// Elige la entrada de la barra de menús con ese título, como un clic.
     Menu(String),
+    /// Responde a la pregunta abierta en la ventana del frente (antes de perder o pisar
+    /// cambios del panel de cambios): `answer save|discard|cancel|overwrite`.
+    Answer(String),
+    /// Como ⌘Q: con cambios sin guardar, pregunta antes.
     Quit,
 }
 
@@ -138,6 +142,7 @@ impl Script {
                     }
                     "cmd" => Step::Cmd(arg != "up"),
                     "drop" => Step::Drop(arg.to_string()),
+                    "answer" => Step::Answer(arg.to_string()),
                     "minimize" => Step::Minimize,
                     "scroll" => Step::Scroll(arg.parse().ok()?),
                     "wheel" => {

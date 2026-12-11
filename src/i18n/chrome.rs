@@ -83,9 +83,7 @@ pub struct T {
     pub diff_unsaved: &'static str,
     /// Aviso del pie cuando `e` (o el doble clic) cae en algo que no se puede editar.
     pub diff_cant_edit: &'static str,
-    /// Aviso del pie cuando ⌘S no escribe porque el archivo cambió en el disco.
-    pub diff_save_conflict: &'static str,
-    /// Aviso del pie cuando ⌘S falla: «No se pudo guardar: <error>».
+    /// Aviso del pie cuando ⌘S (o «Guardar»/«Sobrescribir» de una pregunta) falla: «No se pudo guardar: <error>».
     pub diff_save_failed: fn(&str) -> String,
     /// Aviso del pie cuando `s` se pulsa en un archivo con cambios sin guardar.
     pub diff_save_first: &'static str,
@@ -322,7 +320,6 @@ pub const ES: T = T {
     diff_edit_keys: "←→↑↓ mover   ⌘Z deshacer   ⇧⌘Z rehacer   ⌘S guardar   esc dejar de editar",
     diff_unsaved: "● sin guardar",
     diff_cant_edit: "Esta línea no se puede editar",
-    diff_save_conflict: "El archivo cambió fuera; no se guardó",
     diff_save_failed: diff_save_failed_es,
     diff_save_first: "Guarda el archivo antes de preparar",
     diff_staged: "preparado",
@@ -399,7 +396,6 @@ pub const EN: T = T {
     diff_edit_keys: "←→↑↓ move   ⌘Z undo   ⇧⌘Z redo   ⌘S save   esc stop editing",
     diff_unsaved: "● unsaved",
     diff_cant_edit: "This line can't be edited",
-    diff_save_conflict: "The file changed on disk; not saved",
     diff_save_failed: diff_save_failed_en,
     diff_save_first: "Save the file before staging",
     diff_staged: "staged",

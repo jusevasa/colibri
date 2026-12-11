@@ -573,10 +573,6 @@ impl State {
     }
 
     /// Rutas absolutas con cambios sin guardar, de cualquier carpeta.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "las preguntas antes de cerrar o salir (tarea 3)")
-    )]
     pub fn unsaved(&self) -> Vec<String> {
         let mut v: Vec<String> = self
             .edits
@@ -967,10 +963,6 @@ impl State {
     /// Guarda todos los archivos con cambios sin guardar, de cualquier carpeta (con `force`,
     /// aunque hayan cambiado fuera). Devuelve los que no se pudieron guardar (ruta absoluta)
     /// y por qué.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "las preguntas antes de cerrar o salir (tarea 3)")
-    )]
     pub fn save_all(&mut self, force: bool) -> Vec<(String, SaveError)> {
         let mut errors = Vec::new();
         let mut done = Vec::new();
@@ -991,15 +983,25 @@ impl State {
     }
 
     /// Tira todos los cambios sin guardar, de cualquier carpeta, y deja de editar.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "las preguntas antes de cerrar o salir (tarea 3)")
-    )]
     pub fn discard_all(&mut self) {
         self.edits.clear();
         self.editing = None;
         self.goal = None;
         self.preedit.clear();
+        self.valid = false;
+    }
+
+    /// Tira los cambios sin guardar del archivo `path` (absoluta): suelta su copia y, si
+    /// tenía el cursor, deja de editar. El archivo vuelve a verse como en el disco.
+    pub fn discard_file(&mut self, path: &Path) {
+        if self.edits.remove(path).is_none() {
+            return;
+        }
+        if self.editing.as_deref() == Some(path) {
+            self.editing = None;
+            self.goal = None;
+            self.preedit.clear();
+        }
         self.valid = false;
     }
 
@@ -1386,6 +1388,132 @@ pub enum Action {
     Save,
     /// Al guardar, el archivo (esta ruta) había cambiado en el disco: no se escribió.
     SaveConflict(String),
+}
+
+/// Pregunta antes de perder o pisar cambios sin guardar (la ventana la enseña como un
+/// `Overlay::Ask`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Question {
+    /// Cerrar el panel, la pestaña o la ventana, o salir: «Hay cambios sin guardar en N
+    /// archivos.» (N entre todas las pestañas que se cierran).
+    Unsaved(usize),
+    /// Al guardar, el archivo (ruta absoluta) había cambiado en el disco: «El archivo cambió
+    /// fuera…».
+    Changed(String),
+}
+
+/// Una respuesta a una `Question`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Answer {
+    Save,
+    Discard,
+    Cancel,
+    Overwrite,
+}
+
+impl Question {
+    /// Los botones, en el orden en que se ven; el primero es el elegido al abrir.
+    pub fn answers(&self) -> [Answer; 3] {
+        match self {
+            Question::Unsaved(_) => [Answer::Save, Answer::Discard, Answer::Cancel],
+            Question::Changed(_) => [Answer::Overwrite, Answer::Discard, Answer::Cancel],
+        }
+    }
+}
+
+/// Qué sigue tras una respuesta.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Ya no queda nada sin guardar que se pierda: se cierra (o se sale) como se pidió.
+    Go,
+    /// Cancelar: no se cierra nada; lo que siga sin guardar se queda.
+    Stop,
+    /// Otra pregunta (un archivo cambió fuera al guardar).
+    Ask(Question),
+    /// No se pudo escribir un archivo (permisos, disco): no se cierra; el error, para el pie
+    /// del panel de esa pestaña.
+    Failed(u64, String),
+}
+
+/// Rutas absolutas con cambios sin guardar en las pestañas `ids`, por orden.
+fn unsaved_in(tabs: &HashMap<u64, State>, ids: &[u64]) -> Vec<(u64, String)> {
+    ids.iter()
+        .filter_map(|id| Some((*id, tabs.get(id)?)))
+        .flat_map(|(id, st)| st.unsaved().into_iter().map(move |p| (id, p)))
+        .collect()
+}
+
+/// Antes de cerrar el panel, una pestaña o una ventana, o de salir, con las pestañas `ids`:
+/// la pregunta que toca, o `None` si no hay nada sin guardar.
+pub fn ask_close(tabs: &HashMap<u64, State>, ids: &[u64]) -> Option<Question> {
+    let n = unsaved_in(tabs, ids).len();
+    (n > 0).then_some(Question::Unsaved(n))
+}
+
+/// Aplica la respuesta `a` a la pregunta `q` sobre las pestañas `ids`. «Guardar» escribe
+/// todo lo que no cambió fuera y pregunta por el primero que sí; «Sobrescribir» o «Descartar»
+/// atienden ese archivo y, con `rest` (cerrar o salir, no ⌘S), siguen con el siguiente que
+/// quede sin guardar. Una respuesta que no es de la pregunta la deja como estaba.
+pub fn answer(
+    tabs: &mut HashMap<u64, State>,
+    ids: &[u64],
+    q: &Question,
+    a: Answer,
+    rest: bool,
+) -> Outcome {
+    let next = |tabs: &HashMap<u64, State>| match unsaved_in(tabs, ids).into_iter().next() {
+        Some((_, path)) if rest => Outcome::Ask(Question::Changed(path)),
+        _ => Outcome::Go,
+    };
+    match (q, a) {
+        (_, Answer::Cancel) => Outcome::Stop,
+        (Question::Unsaved(_), Answer::Discard) => {
+            for id in ids {
+                if let Some(st) = tabs.get_mut(id) {
+                    st.discard_all();
+                }
+            }
+            Outcome::Go
+        }
+        (Question::Unsaved(_), Answer::Save) => {
+            let mut changed = None;
+            for id in ids {
+                let Some(st) = tabs.get_mut(id) else {
+                    continue;
+                };
+                for (path, err) in st.save_all(false) {
+                    match err {
+                        SaveError::Io(e) => return Outcome::Failed(*id, e),
+                        SaveError::Changed => {
+                            changed.get_or_insert(path);
+                        }
+                    }
+                }
+            }
+            match changed {
+                Some(path) => Outcome::Ask(Question::Changed(path)),
+                None => Outcome::Go,
+            }
+        }
+        (Question::Changed(path), Answer::Overwrite | Answer::Discard) => {
+            let file = Path::new(path);
+            let owner = ids
+                .iter()
+                .copied()
+                .find(|id| tabs.get(id).is_some_and(|st| st.edits.contains_key(file)));
+            if let Some(id) = owner
+                && let Some(st) = tabs.get_mut(&id)
+            {
+                if a == Answer::Discard {
+                    st.discard_file(file);
+                } else if let Err(SaveError::Io(e)) = st.save_file(file, true) {
+                    return Outcome::Failed(id, e);
+                }
+            }
+            next(tabs)
+        }
+        _ => Outcome::Ask(q.clone()),
+    }
 }
 
 /// El campo de texto del comentario.
@@ -3982,5 +4110,170 @@ mod tests {
         assert_eq!(mezclas, 0);
         std::fs::remove_dir_all(&a).ok();
         std::fs::remove_dir_all(&b).ok();
+    }
+
+    // --- Preguntas antes de perder o pisar cambios (fase 4, tarea 3) ---
+
+    /// Pestaña 1 editando `a.rs` (y `b.rs` si `dos`) con «!» escrito en la línea 6; la 2, con
+    /// el panel abierto y sin cambios.
+    fn pestanas(nombre: &str, dos: bool) -> (PathBuf, HashMap<u64, State>) {
+        let dir = carpeta(nombre, &[("a.rs", &lineas(20)), ("b.rs", &lineas(20))]);
+        let d = en(
+            &dir,
+            vec![file("a.rs", vec![bloque(5)]), file("b.rs", vec![bloque(5)])],
+        );
+        let mut s = State::default();
+        s.rows(&d);
+        // Filas: 0-6 las de `a.rs`, 7-13 las de `b.rs` (la 11 es su añadida).
+        for fila in if dos { vec![4, 11] } else { vec![4] } {
+            s.pick(&d, fila);
+            assert!(s.start_edit(&d, None));
+            s.edit(&d, EditOp::Insert("!".into()));
+        }
+        let mut tabs = HashMap::new();
+        tabs.insert(1, s);
+        tabs.insert(2, State::default());
+        (dir, tabs)
+    }
+
+    #[test]
+    fn cerrar_panel_con_cambios_pregunta() {
+        let (dir, tabs) = pestanas("pregunta", false);
+        assert_eq!(ask_close(&tabs, &[1]), Some(Question::Unsaved(1)));
+        assert_eq!(ask_close(&tabs, &[2]), None);
+        // Cerrar la ventana o salir cuenta todas sus pestañas.
+        assert_eq!(ask_close(&tabs, &[2, 1]), Some(Question::Unsaved(1)));
+        // Las respuestas, en orden: la primera es la que se elige con Enter.
+        assert_eq!(
+            Question::Unsaved(1).answers(),
+            [Answer::Save, Answer::Discard, Answer::Cancel]
+        );
+        assert_eq!(
+            Question::Changed(String::new()).answers(),
+            [Answer::Overwrite, Answer::Discard, Answer::Cancel]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cancelar_no_cierra() {
+        let (dir, mut tabs) = pestanas("cancelar", true);
+        let q = ask_close(&tabs, &[1, 2]).unwrap();
+        assert_eq!(q, Question::Unsaved(2));
+        assert_eq!(
+            answer(&mut tabs, &[1, 2], &q, Answer::Cancel, true),
+            Outcome::Stop
+        );
+        assert_eq!(tabs[&1].unsaved().len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.rs")).unwrap(),
+            lineas(20)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn descartar_cierra_y_suelta_buffers() {
+        let (dir, mut tabs) = pestanas("descartar", true);
+        let q = ask_close(&tabs, &[1]).unwrap();
+        assert_eq!(
+            answer(&mut tabs, &[1], &q, Answer::Discard, true),
+            Outcome::Go
+        );
+        assert!(tabs[&1].unsaved().is_empty());
+        assert!(!tabs[&1].editing());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.rs")).unwrap(),
+            lineas(20)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.rs")).unwrap(),
+            lineas(20)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn guardar_con_cambio_fuera_pregunta_sobrescribir() {
+        let (dir, mut tabs) = pestanas("sobrescribir", true);
+        let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
+        let ruta_a = a.display().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&a, "del agente\n").unwrap();
+        let q = ask_close(&tabs, &[1]).unwrap();
+        // «Guardar»: `b.rs` se escribe y por `a.rs` se pregunta; nada se ha pisado.
+        let r = answer(&mut tabs, &[1], &q, Answer::Save, true);
+        assert_eq!(r, Outcome::Ask(Question::Changed(ruta_a.clone())));
+        assert!(std::fs::read_to_string(&b).unwrap().contains("l6!\n"));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "del agente\n");
+        assert_eq!(tabs[&1].unsaved(), vec![ruta_a.clone()]);
+        // «Cancelar» lo deja todo como estaba.
+        let q = Question::Changed(ruta_a.clone());
+        assert_eq!(
+            answer(&mut tabs, &[1], &q, Answer::Cancel, true),
+            Outcome::Stop
+        );
+        assert_eq!(tabs[&1].unsaved(), vec![ruta_a.clone()]);
+        // «Sobrescribir» escribe lo nuestro y ya se puede cerrar.
+        assert_eq!(
+            answer(&mut tabs, &[1], &q, Answer::Overwrite, true),
+            Outcome::Go
+        );
+        assert!(std::fs::read_to_string(&a).unwrap().contains("l6!\n"));
+        assert!(tabs[&1].unsaved().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn descartar_un_archivo_cambiado_deja_el_del_agente() {
+        let (dir, mut tabs) = pestanas("cambiado", true);
+        let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&a, "del agente\n").unwrap();
+        std::fs::write(&b, "otro\n").unwrap();
+        let (ra, rb) = (a.display().to_string(), b.display().to_string());
+        let q = ask_close(&tabs, &[1]).unwrap();
+        let r = answer(&mut tabs, &[1], &q, Answer::Save, true);
+        assert_eq!(r, Outcome::Ask(Question::Changed(ra.clone())));
+        // «Descartar» suelta solo ese y pregunta por el siguiente.
+        let r = answer(
+            &mut tabs,
+            &[1],
+            &Question::Changed(ra),
+            Answer::Discard,
+            true,
+        );
+        assert_eq!(r, Outcome::Ask(Question::Changed(rb.clone())));
+        assert_eq!(tabs[&1].unsaved(), vec![rb.clone()]);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "del agente\n");
+        // ⌘S (`rest` falso): tras responder por ese archivo no se sigue con otros.
+        let r = answer(
+            &mut tabs,
+            &[1],
+            &Question::Changed(rb),
+            Answer::Discard,
+            false,
+        );
+        assert_eq!(r, Outcome::Go);
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "otro\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn guardar_sin_permiso_no_cierra() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, mut tabs) = pestanas("permiso", false);
+        let a = dir.join("a.rs");
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let q = ask_close(&tabs, &[1]).unwrap();
+        match answer(&mut tabs, &[1], &q, Answer::Save, true) {
+            Outcome::Failed(1, _) => {}
+            r => panic!("{r:?}"),
+        }
+        // Los cambios siguen ahí y el disco, igual.
+        assert_eq!(tabs[&1].unsaved().len(), 1);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), lineas(20));
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

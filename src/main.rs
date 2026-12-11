@@ -173,6 +173,8 @@ pub enum Cmd {
     Clear,
     RenameTab,
     Restart,
+    /// ⌘Q: sale, preguntando antes si hay cambios sin guardar en el panel de cambios.
+    Quit,
     History,
     GoTab(usize),
 }
@@ -696,7 +698,9 @@ impl App {
                     system(m.show_all, sel!(unhideAllApplications:), ""),
                     Entry::Separator,
                     cmd(m.restart, Cmd::Restart),
-                    system(m.quit, sel!(terminate:), "cmd+q"),
+                    // Orden propia y no `terminate:`: antes de salir pregunta si hay
+                    // cambios sin guardar en el panel de cambios de alguna pestaña.
+                    Entry::item(m.quit, Action::Cmd(Cmd::Quit), fixed("cmd+q")),
                 ],
             },
             Menu {
@@ -1461,9 +1465,116 @@ impl App {
         };
         if on {
             self.diff_tabs.entry(id).or_default().focus = true;
-        } else {
+        } else if self.guard(&[id], overlay::Then::ClosePanel(id)) {
             // Cerrar suelta su memoria; la de la ventana (diff, hilo), en la pasada siguiente.
+            // Con cambios sin guardar, antes pregunta (`guard`).
             self.diff_tabs.remove(&id);
+        }
+    }
+
+    /// Antes de cerrar el panel, una pestaña o la ventana, o de salir, con las pestañas `ids`:
+    /// true si nada sin guardar se perdería (adelante). Si no, abre en esta ventana la
+    /// pregunta (`Overlay::Ask`, que sigue con `then` tras «Guardar» o «Descartar») y
+    /// devuelve false; con una pregunta ya abierta, no abre otra.
+    fn guard(&mut self, ids: &[u64], then: overlay::Then) -> bool {
+        if matches!(self.w.overlay, overlay::Overlay::Ask { .. }) {
+            return false;
+        }
+        let Some(q) = diff_view::ask_close(&self.diff_tabs, ids) else {
+            return true;
+        };
+        if !matches!(self.w.overlay, overlay::Overlay::None) {
+            self.cancel_overlay();
+        }
+        if self.script.is_some() {
+            eprintln!("guion: pregunta {q:?}");
+        }
+        self.w.overlay = overlay::Overlay::Ask { q, then, sel: 0 };
+        self.w.ctx.request_repaint();
+        false
+    }
+
+    /// Las pestañas a las que afecta lo que se estaba haciendo al preguntar.
+    fn then_ids(&self, then: overlay::Then) -> Vec<u64> {
+        use overlay::Then;
+        match then {
+            Then::Save(id) | Then::ClosePanel(id) | Then::CloseTab(id) => vec![id],
+            Then::CloseWindow => self.w.sessions.iter().map(|s| s.id).collect(),
+            Then::Quit { .. } => self
+                .windows()
+                .flat_map(|w| w.sessions.iter().map(|s| s.id))
+                .collect(),
+        }
+    }
+
+    /// ⌘Q (o reiniciar con la versión nueva): pregunta si hay cambios sin guardar en
+    /// cualquier pestaña de cualquier ventana; si no, sale como antes.
+    fn quit(&mut self, restart: bool) {
+        let then = overlay::Then::Quit { restart };
+        let ids = self.then_ids(then);
+        if self.guard(&ids, then) {
+            self.proceed(then);
+        }
+    }
+
+    /// Respuesta a la pregunta abierta en esta ventana (botón, Enter o el paso `answer`).
+    pub fn answer(&mut self, ctx: &egui::Context, a: diff_view::Answer) {
+        let overlay::Overlay::Ask { q, then, .. } = self.w.overlay.clone() else {
+            return;
+        };
+        let ids = self.then_ids(then);
+        // Tras ⌘S solo cuenta ese archivo; al cerrar o salir, todos los que queden.
+        let rest = !matches!(then, overlay::Then::Save(_));
+        let out = diff_view::answer(&mut self.diff_tabs, &ids, &q, a, rest);
+        if self.script.is_some() {
+            eprintln!("guion: respuesta {a:?} → {out:?}");
+        }
+        if a != diff_view::Answer::Cancel {
+            // Lo escrito o tirado se ve ya: diff urgente, y se vuelve a mezclar aunque llegue
+            // igual (un archivo descartado dejaba de estar congelado, pero el diff que se ve
+            // aún lo tenía).
+            self.w.diff_kick = true;
+            if let Some((_, version, _)) = &mut self.w.diff_shown {
+                *version = u64::MAX;
+            }
+        }
+        self.w.overlay = overlay::Overlay::None;
+        match out {
+            diff_view::Outcome::Go => self.proceed(then),
+            diff_view::Outcome::Stop => {}
+            diff_view::Outcome::Ask(q) => {
+                self.w.overlay = overlay::Overlay::Ask { q, then, sel: 0 };
+            }
+            diff_view::Outcome::Failed(tab, e) => {
+                self.diff_notice(tab, (i18n::t().chrome.diff_save_failed)(&e), 4);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Sigue con lo que se estaba haciendo al preguntar, ya sin nada sin guardar que perder.
+    fn proceed(&mut self, then: overlay::Then) {
+        use overlay::Then;
+        match then {
+            Then::Save(_) => {}
+            Then::ClosePanel(id) => {
+                self.diff_tabs.remove(&id);
+            }
+            Then::CloseTab(id) => {
+                if let Some(i) = self.w.sessions.iter().position(|s| s.id == id) {
+                    self.close_tab(i);
+                }
+            }
+            // Vuelve a pasar por `close_requested` en `logic`, que ya no pregunta.
+            Then::CloseWindow => self.w.ctx.send_viewport_cmd(ViewportCommand::Close),
+            Then::Quit { restart: true } => self.restart(),
+            // El guion cierra las ventanas (como hacía `quit`); si no, como «Salir» de macOS.
+            Then::Quit { restart: false } if self.script.is_some() => {
+                for w in self.windows() {
+                    w.ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+            Then::Quit { restart: false } => macos::terminate(),
         }
     }
 
@@ -1576,6 +1687,9 @@ impl App {
                 st.pick(&d, n);
                 if st.start_edit(&d, None) {
                     st.focus = true;
+                    // Como el doble clic, que quita el foco de egui a la terminal: sin esto,
+                    // tras devolverle el teclado (Esc) el panel no lo recuperaba (`diff_free`).
+                    ctx.memory_mut(|m| m.request_focus(diff_view::keys_id()));
                 } else {
                     eprintln!("guion: diff edit {n}? (no se puede editar)");
                 }
@@ -1585,9 +1699,7 @@ impl App {
                 self.diff_follow();
                 if let Some(diff_view::Action::SaveConflict(path)) = self.diff_save() {
                     eprintln!("guion: diff save: {path} cambió en el disco");
-                    if let Some(tab) = self.active_id() {
-                        self.diff_notice(tab, i18n::t().chrome.diff_save_conflict.to_string(), 4);
-                    }
+                    self.ask_conflict(path);
                 }
             }
             "fold" | "gap" => {
@@ -1683,6 +1795,26 @@ impl App {
                 None
             }
         }
+    }
+
+    /// ⌘S no escribió `path` (absoluta) porque cambió en el disco: pregunta si sobrescribir,
+    /// descartar lo nuestro o dejarlo como está.
+    fn ask_conflict(&mut self, path: String) {
+        let Some(tab) = self.active_id() else {
+            return;
+        };
+        if matches!(self.w.overlay, overlay::Overlay::Ask { .. }) {
+            return;
+        }
+        if !matches!(self.w.overlay, overlay::Overlay::None) {
+            self.cancel_overlay();
+        }
+        self.w.overlay = overlay::Overlay::Ask {
+            q: diff_view::Question::Changed(path),
+            then: overlay::Then::Save(tab),
+            sel: 0,
+        };
+        self.w.ctx.request_repaint();
     }
 
     /// Aviso en el pie del panel de cambios de la pestaña `tab` durante `secs` segundos.
@@ -2037,7 +2169,13 @@ impl App {
                 let cwd = self.w.sessions.get(self.w.active).map(|s| s.cwd.clone());
                 self.new_tab(ctx, cwd);
             }
-            Cmd::CloseTab => self.close_tab(self.w.active),
+            Cmd::CloseTab => {
+                if let Some(id) = self.active_id()
+                    && self.guard(&[id], overlay::Then::CloseTab(id))
+                {
+                    self.close_tab(self.w.active);
+                }
+            }
             Cmd::NewWindow => {
                 let cwd = self.w.sessions.get(self.w.active).map(|s| s.cwd.clone());
                 self.new_window(cwd);
@@ -2156,7 +2294,8 @@ impl App {
                     &["-t".into(), config::path().display().to_string()],
                 );
             }
-            Cmd::Restart => self.restart(),
+            Cmd::Restart => self.quit(true),
+            Cmd::Quit => self.quit(false),
             Cmd::History => {
                 if matches!(self.w.overlay, overlay::Overlay::History { .. }) {
                     self.cancel_overlay();
@@ -2458,10 +2597,23 @@ impl App {
                     }
                 }
             },
-            Some(debug::Step::Quit) => {
-                for w in self.windows() {
-                    w.ctx.send_viewport_cmd(ViewportCommand::Close);
+            // Como ⌘Q: pregunta si hay cambios sin guardar.
+            Some(debug::Step::Quit) => self.quit(false),
+            Some(debug::Step::Answer(what)) => {
+                let a = match what.as_str() {
+                    "save" => diff_view::Answer::Save,
+                    "discard" => diff_view::Answer::Discard,
+                    "cancel" => diff_view::Answer::Cancel,
+                    "overwrite" => diff_view::Answer::Overwrite,
+                    _ => {
+                        eprintln!("guion: answer {what}?");
+                        return;
+                    }
+                };
+                if !matches!(self.w.overlay, overlay::Overlay::Ask { .. }) {
+                    eprintln!("guion: answer {what}? (sin pregunta)");
                 }
+                self.answer(ctx, a);
             }
             Some(debug::Step::Wait(_)) | None => {}
         }
@@ -3052,7 +3204,10 @@ impl App {
         {
             s.color = color;
         }
-        if let Some(i) = close {
+        if let Some(i) = close
+            && let Some(id) = self.w.sessions.get(i).map(|s| s.id)
+            && self.guard(&[id], overlay::Then::CloseTab(id))
+        {
             self.close_tab(i);
         }
         if let Some(i) = rename {
@@ -3064,7 +3219,7 @@ impl App {
             self.new_tab(&ctx, cwd);
         }
         if restart {
-            self.restart();
+            self.quit(true);
         }
         if upgrade {
             self.start_upgrade(&ctx);
@@ -3678,6 +3833,15 @@ impl shell::App for App {
 
     fn logic(&mut self, win: WindowId, ctx: &egui::Context) {
         self.enter(win);
+        // Cerrar la ventana (botón rojo, ⌘⇧W, el guion) con cambios sin guardar en alguna de
+        // sus pestañas: se cancela el cierre y se pregunta. Tras «Guardar» o «Descartar» la
+        // pregunta vuelve a pedir el cierre, que ya pasa.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let ids = self.then_ids(overlay::Then::CloseWindow);
+            if !self.guard(&ids, overlay::Then::CloseWindow) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+        }
         self.w.focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if self.w.focused {
             self.front = Some(win);
@@ -4248,12 +4412,7 @@ impl shell::App for App {
                     }
                 }
                 diff_view::Action::Save => next = self.diff_save(),
-                // Hasta que haya pregunta (sobrescribir, descartar, cancelar), el pie lo dice.
-                diff_view::Action::SaveConflict(_) => {
-                    if let Some(tab) = self.active_id() {
-                        self.diff_notice(tab, i18n::t().chrome.diff_save_conflict.to_string(), 4);
-                    }
-                }
+                diff_view::Action::SaveConflict(path) => self.ask_conflict(path),
                 diff_view::Action::None => {}
             }
         }

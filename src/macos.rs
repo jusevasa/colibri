@@ -282,3 +282,13 @@ pub fn visible_frame_at(p: egui::Pos2) -> Option<egui::Rect> {
         ))
     }
 }
+
+/// Sale de la aplicación como «Salir» del menú del sistema (`terminate:`). Desde el hilo
+/// principal.
+pub fn terminate() {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let nil: *mut AnyObject = std::ptr::null_mut();
+        let _: () = msg_send![app, terminate: nil];
+    }
+}
