@@ -3629,11 +3629,14 @@ impl shell::App for App {
         let diff_loaded = if self.show_diff {
             Some(self.diff_poll(&ctx))
         } else {
-            // Cerrado (también desde otra ventana): sin foco ni ampliación, y al abrirlo se
-            // pide el diff en el acto.
-            self.w.diff.focus = false;
-            self.w.diff.full = false;
-            self.w.diff_edge = None;
+            // Cerrado (también desde otra ventana): al abrirlo se pide el diff en el acto. En
+            // el primer cuadro cerrado suelta todo lo que guardaba (filas, textos de los tramos,
+            // el último diff y el de su hilo): el panel cerrado no cuesta memoria.
+            if self.w.diff_edge.take().is_some() || self.w.diff_shown.is_some() {
+                self.w.diff = diff_view::State::default();
+                self.w.diff_shown = None;
+                self.w.diff_watch = diff::Watch::new();
+            }
             None
         };
         let mut diff_action = diff_view::Action::None;
