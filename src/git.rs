@@ -12,6 +12,21 @@ pub struct Info {
     pub branch: String,
     /// Archivos modificados, nuevos o borrados. None = aún no se sabe.
     pub changes: Option<usize>,
+    /// Líneas añadidas y quitadas en los archivos con seguimiento (`git diff HEAD --numstat`).
+    /// None = no se pudo saber (p. ej. un repo sin commits).
+    pub lines: Option<(usize, usize)>,
+}
+
+impl Info {
+    /// Lo que dice la caja de cambios del prompt: «21», o «21 +2549 −175» si hay líneas
+    /// añadidas o quitadas (el signo menos es U+2212).
+    pub fn changes_text(&self) -> Option<String> {
+        let n = self.changes?;
+        Some(match self.lines {
+            Some((a, d)) if (a, d) != (0, 0) => format!("{n} +{a} \u{2212}{d}"),
+            _ => n.to_string(),
+        })
+    }
 }
 
 /// Entre dos `git status` seguidos: en repos grandes no es gratis.
@@ -76,6 +91,7 @@ impl Watch {
                 std::thread::spawn(move || {
                     let info = branch(&dir).map(|branch| Info {
                         changes: changes(&dir),
+                        lines: lines(&dir),
                         branch,
                     });
                     *result.lock().unwrap() = (dir, info);
@@ -91,10 +107,15 @@ impl Watch {
         let result = self.result.lock().unwrap();
         // Los cambios del último `git status` de esta carpeta (aunque sea de la rama anterior,
         // hasta que llegue el nuevo) y la rama recién leída.
-        let changes = (result.0 == cwd)
-            .then(|| result.1.as_ref().and_then(|i| i.changes))
-            .flatten();
-        head.map(|branch| Info { branch, changes })
+        let (changes, lines) = match result.1.as_ref().filter(|_| result.0 == cwd) {
+            Some(i) => (i.changes, i.lines),
+            None => (None, None),
+        };
+        head.map(|branch| Info {
+            branch,
+            changes,
+            lines,
+        })
     }
 }
 
@@ -252,9 +273,79 @@ fn changes(dir: &Path) -> Option<usize> {
     })
 }
 
+/// Líneas añadidas y quitadas respecto a HEAD, solo en archivos con seguimiento. Sin
+/// configuración del usuario que altere el diff (programas externos, textconv).
+fn lines(dir: &Path) -> Option<(usize, usize)> {
+    let out = std::process::Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "HEAD",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_numstat(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Suma de la salida de `git diff --numstat -z`: «añadidas TAB quitadas TAB ruta NUL». En un
+/// renombrado la ruta va vacía y las dos rutas (origen y destino) siguen como registros
+/// aparte. Los binarios (`-` y `-`) no suman.
+fn parse_numstat(out: &str) -> (usize, usize) {
+    let mut records = out.split('\0');
+    let (mut added, mut removed) = (0, 0);
+    while let Some(record) = records.next() {
+        let mut fields = record.splitn(3, '\t');
+        let (Some(a), Some(d), Some(path)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if path.is_empty() {
+            records.next();
+            records.next();
+        }
+        added += a.parse().unwrap_or(0);
+        removed += d.parse().unwrap_or(0);
+    }
+    (added, removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numstat_suma_y_salta_binarios() {
+        assert_eq!(
+            parse_numstat("3\t1\ta.rs\0-\t-\tlogo.png\x0010\t0\t\0viejo\0nuevo\0"),
+            (13, 1)
+        );
+    }
+
+    #[test]
+    fn texto_de_la_caja() {
+        let i = |c, l| Info {
+            branch: "main".into(),
+            changes: Some(c),
+            lines: l,
+        };
+        assert_eq!(i(0, Some((0, 0))).changes_text().as_deref(), Some("0"));
+        assert_eq!(
+            i(21, Some((2549, 175))).changes_text().as_deref(),
+            Some("21 +2549 \u{2212}175")
+        );
+        assert_eq!(i(3, None).changes_text().as_deref(), Some("3"));
+    }
 
     #[test]
     fn ramas_de_for_each_ref() {

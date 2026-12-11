@@ -623,7 +623,7 @@ struct TagCache {
 type ChipCells = Vec<(char, Option<char>)>;
 
 /// Lo que debe decir una línea de cajas de `cols` celdas: «carpeta rama cambios».
-fn chip_cells(dir: &Path, branch: Option<&str>, changes: Option<usize>, cols: usize) -> ChipCells {
+fn chip_cells(dir: &Path, branch: Option<&str>, changes: Option<&str>, cols: usize) -> ChipCells {
     let extras: Vec<(char, String)> = [
         branch.map(|b| (CHIP_BRANCH, b.to_string())),
         branch.and(changes).map(|n| (CHIP_CHANGES, n.to_string())),
@@ -1432,7 +1432,7 @@ impl Session {
     /// quedar en la rejilla, las cajas persisten: suben con el historial y cada prompt
     /// conserva lo que valía cuando se usó. Mientras el prompt es el actual se va
     /// actualizando (y se vuelve a sellar si el shell lo repinta).
-    pub fn stamp_prompt(&mut self, branch: Option<&str>, changes: Option<usize>) {
+    pub fn stamp_prompt(&mut self, branch: Option<&str>, changes: Option<&str>) {
         use alacritty_terminal::term::TermMode;
         let mut term = self.term.lock();
         if term

@@ -3528,7 +3528,7 @@ impl shell::App for App {
                     if let Some((_, info)) = &chips {
                         s.stamp_prompt(
                             info.as_ref().map(|i| i.branch.as_str()),
-                            info.as_ref().and_then(|i| i.changes),
+                            info.as_ref().and_then(|i| i.changes_text()).as_deref(),
                         );
                     }
                     quiet = view::show(ui, s, &pal, &metrics, focused, keyboard, chips.is_some());
@@ -3572,7 +3572,10 @@ impl shell::App for App {
             });
 
         if let Some((chip, rect)) = chip_clicked {
-            self.open_picker(&ctx, chip, rect.left_bottom());
+            // El clic en los cambios no abre nada todavía (el panel de revisión llega después).
+            if chip != session::CHIP_CHANGES {
+                self.open_picker(&ctx, chip, rect.left_bottom());
+            }
         }
 
         // Los puntos de un agente trabajando los anima Core Animation sin pedir cuadros
@@ -3718,22 +3721,35 @@ fn prompt_chips(
     let h = full.height();
     // El mismo tamaño que el texto de la terminal (la caja mide una fila, así que cabe).
     let font = FontId::new(font_size.min(h * 0.8), FontFamily::Name("term-bold".into()));
-    let chips: Vec<(Icon, String, Color32)> = parts
+    // Cada caja lleva su texto en trozos de un color (los cambios: «± N», «+A» y «−B»).
+    type Segs = Vec<(String, Color32)>;
+    let chips: Vec<(Icon, Segs)> = parts
         .iter()
         .map(|(kind, text)| match *kind {
-            session::CHIP_BRANCH => (Icon::Branch, text.clone(), pal.done),
-            session::CHIP_HOST => (Icon::Person, text.clone(), pal.accent),
+            session::CHIP_BRANCH => (Icon::Branch, vec![(text.clone(), pal.done)]),
+            session::CHIP_HOST => (Icon::Person, vec![(text.clone(), pal.accent)]),
             session::CHIP_CHANGES => {
-                let color = if text == "0" { pal.muted } else { pal.ansi[3] };
-                (Icon::None, format!("± {text}"), color)
+                let mut words = text.split(' ');
+                let n = words.next().unwrap_or("");
+                let color = if n == "0" { pal.muted } else { pal.ansi[3] };
+                let mut segs: Segs = vec![(format!("\u{b1} {n}"), color)];
+                for w in words {
+                    let color = if w.starts_with('+') {
+                        pal.done
+                    } else {
+                        pal.ansi[1]
+                    };
+                    segs.push((w.to_string(), color));
+                }
+                (Icon::None, segs)
             }
-            _ => (Icon::Folder, text.clone(), pal.fg),
+            _ => (Icon::Folder, vec![(text.clone(), pal.fg)]),
         })
         .collect();
     let mut x = full.left();
     // La carpeta se recorta por el inicio si no cabe; las demás cajas tienen prioridad.
     let others: f32 = chips.len().saturating_sub(1) as f32 * 120.0;
-    for (icon, text, color) in chips {
+    for (icon, segs) in chips {
         let icon_w = if matches!(icon, Icon::None) {
             0.0
         } else {
@@ -3743,8 +3759,16 @@ fn prompt_chips(
             Icon::Folder => (full.right() - x - others - icon_w - 30.0).max(60.0),
             _ => 220.0,
         };
-        let galley = elided(ui.ctx(), &text, &font, color, max_w);
-        let w = 9.0 + icon_w + galley.size().x + 9.0;
+        // Los trozos de una caja (los cambios) van separados por un espacio.
+        let gap = 6.0;
+        let galleys: Vec<_> = segs
+            .iter()
+            .map(|(text, color)| elided(ui.ctx(), text, &font, *color, max_w))
+            .collect();
+        let text_w = galleys.iter().map(|g| g.size().x).sum::<f32>()
+            + gap * galleys.len().saturating_sub(1) as f32;
+        let color = segs[0].1;
+        let w = 9.0 + icon_w + text_w + 9.0;
         let rect = Rect::from_min_size(Pos2::new(x, full.top()), Vec2::new(w, h));
         if rect.right() > full.right() {
             break;
@@ -3752,7 +3776,8 @@ fn prompt_chips(
         let button = match icon {
             Icon::Folder => Some(session::CHIP_DIR),
             Icon::Branch => Some(session::CHIP_BRANCH),
-            Icon::Person | Icon::None => None,
+            Icon::None => Some(session::CHIP_CHANGES),
+            Icon::Person => None,
         }
         .filter(|_| live);
         let hovered = button.is_some_and(|chip| {
@@ -3795,14 +3820,16 @@ fn prompt_chips(
             }
             Icon::None => {}
         }
-        p.galley(
-            Pos2::new(
-                rect.left() + 9.0 + icon_w,
-                rect.center().y - galley.size().y / 2.0,
-            ),
-            galley,
-            color,
-        );
+        let mut tx = rect.left() + 9.0 + icon_w;
+        for (galley, (_, seg_color)) in galleys.into_iter().zip(&segs) {
+            let width = galley.size().x;
+            p.galley(
+                Pos2::new(tx, rect.center().y - galley.size().y / 2.0),
+                galley,
+                *seg_color,
+            );
+            tx += width + gap;
+        }
         x = rect.right() + 6.0;
     }
     clicked
