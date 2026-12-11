@@ -733,14 +733,57 @@ fn git_write(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<(), Stri
     }
 }
 
+/// El bloque con su `@@` rehecho para un parche que lleva solo algunos bloques del diff, como
+/// hace `git add -p`. `git apply` busca cada bloque en el lado de destino (el nuevo; el viejo
+/// con `--reverse`), que da por aplicados todos los bloques anteriores del diff: si se salta
+/// uno que cambia el número de líneas, los siguientes caerían desplazados (o sobre una línea
+/// repetida) y git no avisaría. Se recalcula ese lado desde el de origen más `shift`, lo que
+/// suman (nuevas − viejas) los bloques elegidos anteriores. Con `-U0`, un lado de longitud 0
+/// dice «tras la línea N», así que el otro lado empieza una línea más allá.
+fn rebase_hunk(h: &RawHunk, shift: i64, reverse: bool) -> String {
+    // Primera línea afectada en el lado de origen y su longitud en cada lado.
+    let (src_start, src_len, dst_len) = if reverse {
+        (h.new_start, h.new_len, h.old_len)
+    } else {
+        (h.old_start, h.old_len, h.new_len)
+    };
+    let first = i64::from(src_start) + i64::from(src_len == 0);
+    let dst_first = if reverse {
+        first - shift
+    } else {
+        first + shift
+    };
+    let dst_start = (dst_first - i64::from(dst_len == 0)).max(0) as u32;
+    let (old_start, new_start) = if reverse {
+        (dst_start, h.new_start)
+    } else {
+        (h.old_start, dst_start)
+    };
+    // El resto de la primera línea (contexto tras el segundo `@@` y salto) y el cuerpo, tal cual.
+    let (first_line, body) = h
+        .text
+        .split_at(h.text.find('\n').map_or(h.text.len(), |i| i + 1));
+    let tail = first_line
+        .strip_prefix("@@ ")
+        .and_then(|r| r.split_once(" @@"))
+        .map_or("\n", |(_, t)| t);
+    format!(
+        "@@ -{old_start},{} +{new_start},{} @@{tail}{body}",
+        h.old_len, h.new_len
+    )
+}
+
 /// `git apply --cached --unidiff-zero` de la cabecera más esos bloques (al revés para quitar).
+/// `hunks`, en el orden del diff.
 fn apply_hunks(root: &Path, header: &str, hunks: &[&RawHunk], reverse: bool) -> Result<(), String> {
     if hunks.is_empty() {
         return Ok(());
     }
     let mut patch = header.to_string();
+    let mut shift = 0i64;
     for h in hunks {
-        patch.push_str(&h.text);
+        patch.push_str(&rebase_hunk(h, shift, reverse));
+        shift += i64::from(h.new_len) - i64::from(h.old_len);
     }
     let mut args = vec!["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn"];
     if reverse {
@@ -1643,5 +1686,103 @@ index 1111111..2222222 100644
             assert!(t.elapsed() < Duration::from_secs(2));
             assert!(e.contains("index.lock"), "{e}");
         }
+    }
+
+    /// Lo que hay en el índice para `ruta`.
+    fn indice(dir: &Path, ruta: &str) -> String {
+        salida(dir, &["show", &format!(":{ruta}")])
+    }
+
+    /// Las líneas de `t` con `extra` insertadas tras la línea `tras` (desde 1; 0 = al principio).
+    fn insertar(t: &str, tras: usize, extra: &[&str]) -> String {
+        let mut v: Vec<&str> = t.lines().collect();
+        for (i, e) in extra.iter().enumerate() {
+            v.insert(tras + i, e);
+        }
+        v.join("\n") + "\n"
+    }
+
+    #[test]
+    fn preparar_un_bloque_tras_otro_que_inserta() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), lineas(30)).unwrap();
+        commit_all(&dir);
+        let t = insertar(&lineas(30), 25, &["Y"]);
+        let t = insertar(&t, 2, &["n1", "n2", "n3"]);
+        std::fs::write(dir.join("a.txt"), t).unwrap();
+        let d = load(&dir).unwrap();
+        assert_eq!(archivo(&d, "a.txt").hunks.len(), 2);
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[1])).unwrap();
+        assert_eq!(indice(&dir, "a.txt"), insertar(&lineas(30), 25, &["Y"]));
+    }
+
+    #[test]
+    fn quitar_un_bloque_tras_otro_que_cambia_el_largo() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), lineas(30)).unwrap();
+        commit_all(&dir);
+        let con_tres = insertar(&lineas(30), 2, &["n1", "n2", "n3"]);
+        std::fs::write(dir.join("a.txt"), con_tres.replace("l25\n", "")).unwrap();
+        run(&dir, &["add", "a.txt"]);
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "a.txt");
+        assert_eq!(
+            (f.hunk_stage(0), f.hunk_stage(1)),
+            (Stage::Full, Stage::Full)
+        );
+        apply_stage(&d.root, f, &op("a.txt", &[1])).unwrap();
+        assert_eq!(indice(&dir, "a.txt"), con_tres);
+    }
+
+    #[test]
+    fn preparar_con_lineas_repetidas_va_a_su_sitio() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        let ab: String = (0..40)
+            .map(|i| if i % 2 == 0 { "a\n" } else { "b\n" })
+            .collect();
+        std::fs::write(dir.join("a.txt"), &ab).unwrap();
+        commit_all(&dir);
+        let mut v: Vec<&str> = ab.lines().collect();
+        v[19] = "CHG";
+        let cambiado = v.join("\n") + "\n";
+        std::fs::write(dir.join("a.txt"), insertar(&cambiado, 0, &["x", "y"])).unwrap();
+        let d = load(&dir).unwrap();
+        assert_eq!(archivo(&d, "a.txt").hunks.len(), 2);
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[1])).unwrap();
+        assert_eq!(indice(&dir, "a.txt"), cambiado);
+        // Y al revés: quitar solo ese bloque con el de arriba también preparado.
+        run(&dir, &["add", "a.txt"]);
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[1])).unwrap();
+        assert_eq!(indice(&dir, "a.txt"), insertar(&ab, 0, &["x", "y"]));
+    }
+
+    #[test]
+    fn rehacer_cabeceras_con_todos_los_bloques_no_cambia_nada() {
+        // Diff -U0 con inserción (+3), borrado (−2) y cambio: con todos los bloques, las
+        // cabeceras rehechas son las de git, en los dos sentidos.
+        let t = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -2,0 +3,3 @@ f\n+a\n+b\n+c\n@@ -10,2 +12,0 @@\n-d\n-e\n@@ -20,1 +21,1 @@\n-f\n+g\n";
+        let files = parse_raw(t);
+        let hunks = &files[0].2;
+        for reverse in [false, true] {
+            let mut shift = 0;
+            for h in hunks {
+                assert_eq!(rebase_hunk(h, shift, reverse), h.text);
+                shift += i64::from(h.new_len) - i64::from(h.old_len);
+            }
+        }
+        // Solo el tercero, sin los dos de antes: su lado de destino vuelve a la línea 20.
+        assert!(rebase_hunk(&hunks[2], 0, false).starts_with("@@ -20,1 +20,1 @@\n"));
+        assert!(rebase_hunk(&hunks[2], 0, true).starts_with("@@ -21,1 +21,1 @@\n"));
+        // Solo el borrado: «tras la línea 9» en el lado nuevo.
+        assert!(rebase_hunk(&hunks[1], 0, false).starts_with("@@ -10,2 +9,0 @@\n"));
+        // Archivo nuevo (`-0,0 +1,N`): sigue igual.
+        let nuevo =
+            &parse_raw("diff --git a/y b/y\n--- /dev/null\n+++ b/y\n@@ -0,0 +1 @@\n+h\n")[0].2[0];
+        assert!(rebase_hunk(nuevo, 0, false).starts_with("@@ -0,0 +1,1 @@\n"));
+        assert!(rebase_hunk(nuevo, 0, true).starts_with("@@ -0,0 +1,1 @@\n"));
     }
 }
