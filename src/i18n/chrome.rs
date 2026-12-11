@@ -69,6 +69,9 @@ pub struct T {
     pub diff_unchanged: fn(u32) -> String,
     pub diff_big: &'static str,
     pub diff_binary: &'static str,
+    /// Archivo que no se lee: sin seguir y de más de 1 MB, fuera de los topes o un enlace; y
+    /// los tramos de un archivo de más de 1 MB, que no se abren.
+    pub diff_unread: &'static str,
     pub diff_not_repo: &'static str,
     pub diff_clean: &'static str,
     pub diff_loading: &'static str,
@@ -265,6 +268,7 @@ pub const ES: T = T {
     diff_unchanged: diff_unchanged_es,
     diff_big: "diff grande: mostrar",
     diff_binary: "binario",
+    diff_unread: "demasiado grande, no se lee",
     diff_not_repo: "Esta carpeta no es un repositorio git",
     diff_clean: "Sin cambios",
     diff_loading: "Calculando cambios…",
@@ -326,6 +330,7 @@ pub const EN: T = T {
     diff_unchanged: diff_unchanged_en,
     diff_big: "large diff: show",
     diff_binary: "binary",
+    diff_unread: "too large, not read",
     diff_not_repo: "This folder is not a git repository",
     diff_clean: "No changes",
     diff_loading: "Computing changes…",

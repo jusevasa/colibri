@@ -10,8 +10,17 @@ use std::time::{Duration, Instant};
 
 /// Por encima de este número de líneas cambiadas, un archivo se marca como grande.
 pub const BIG_LINES: usize = 3_000;
-/// Un archivo sin seguir más grande que esto no se lee.
-pub const MAX_UNTRACKED: u64 = 1 << 20;
+/// Tope de 1 MB por archivo: un sin seguir más grande no se lee, un diff cuyas líneas pasan de
+/// esto sale plegado como grande y los tramos sin cambios de un archivo más grande no se abren.
+pub const MAX_FILE: u64 = 1 << 20;
+/// Topes de los archivos sin seguir que se leen en cada consulta: una carpeta como
+/// `node_modules/` o `.venv/` sin ignorar haría leer decenas de miles de archivos cada 3 s y
+/// tenerlos en memoria. Pasado cualquiera de los dos, los demás se listan sin leerlos.
+pub const MAX_UNTRACKED_FILES: usize = 2_000;
+pub const MAX_UNTRACKED_BYTES: u64 = 8 << 20;
+/// Una línea más larga se corta aquí (con «…» al final): un JSON minificado de una sola
+/// línea no debe llegar entero al dibujo.
+pub const MAX_LINE_CHARS: usize = 2_000;
 /// Hash del árbol vacío: la base cuando el repo aún no tiene commits.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// Un NUL en estos primeros bytes delata un archivo binario.
@@ -58,6 +67,12 @@ pub struct File {
     pub status: Status,
     pub binary: bool,
     pub big: bool,
+    /// Sin seguir y sin leer: más de `MAX_FILE`, fuera de los topes de los sin seguir o un
+    /// enlace simbólico (no se sigue). Se lista, pero no hay nada que mostrar.
+    pub unread: bool,
+    /// En el disco pasa de `MAX_FILE`: sus tramos sin cambios no se abren (habría que leerlo
+    /// entero en el hilo de la interfaz).
+    pub heavy: bool,
     pub added: usize,
     pub removed: usize,
     pub hunks: Vec<Hunk>,
@@ -175,9 +190,18 @@ fn parse_hunk_header(line: &str) -> Option<Hunk> {
     })
 }
 
-fn finish(mut f: File, out: &mut Vec<File>) {
-    f.big = f.added + f.removed > BIG_LINES;
+/// Cierra un archivo del diff: `bytes` es lo que suman sus líneas (antes de recortarlas).
+fn finish(mut f: File, bytes: u64, out: &mut Vec<File>) {
+    f.big = f.added + f.removed > BIG_LINES || bytes > MAX_FILE;
     out.push(f);
+}
+
+/// El texto de una línea, cortado a `MAX_LINE_CHARS` caracteres con «…» al final.
+fn cut(s: &str) -> String {
+    match s.char_indices().nth(MAX_LINE_CHARS) {
+        Some((i, _)) => format!("{}\u{2026}", &s[..i]),
+        None => s.to_string(),
+    }
 }
 
 fn blank(path: String) -> File {
@@ -186,6 +210,8 @@ fn blank(path: String) -> File {
         status: Status::Modified,
         binary: false,
         big: false,
+        unread: false,
+        heavy: false,
         added: 0,
         removed: 0,
         hunks: Vec::new(),
@@ -199,11 +225,13 @@ pub fn parse(text: &str) -> Vec<File> {
     let mut old_path: Option<String> = None;
     let mut in_hunk = false;
     let (mut old_n, mut new_n) = (0u32, 0u32);
+    let mut bytes = 0u64;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(f) = cur.take() {
-                finish(f, &mut files);
+                finish(f, bytes, &mut files);
             }
+            bytes = 0;
             cur = Some(blank(guess_path(rest)));
             old_path = None;
             in_hunk = false;
@@ -235,12 +263,13 @@ pub fn parse(text: &str) -> Vec<File> {
                 Kind::Removed => f.removed += 1,
                 Kind::Context => {}
             }
+            bytes += body.len() as u64;
             if let Some(h) = f.hunks.last_mut() {
                 h.lines.push(Line {
                     kind,
                     old,
                     new,
-                    text: body.to_string(),
+                    text: cut(body),
                 });
             }
             continue;
@@ -281,7 +310,7 @@ pub fn parse(text: &str) -> Vec<File> {
         }
     }
     if let Some(f) = cur.take() {
-        finish(f, &mut files);
+        finish(f, bytes, &mut files);
     }
     files
 }
@@ -308,20 +337,38 @@ pub fn root(dir: &Path) -> Option<PathBuf> {
     (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
-/// Un archivo sin seguir, entero como líneas añadidas (o marcado grande/binario sin leerlo).
-fn untracked(root: &Path, rel: &str) -> Option<File> {
+/// Lo que queda de los topes de los sin seguir en una consulta: archivos y bytes.
+struct Budget {
+    files: usize,
+    bytes: u64,
+}
+
+/// Un archivo sin seguir, entero como líneas añadidas (o marcado binario o sin leer). Los
+/// enlaces simbólicos no se siguen, y lo que no cabe en `budget` no se lee.
+fn untracked(root: &Path, rel: &str, budget: &mut Budget) -> Option<File> {
+    let mut f = blank(rel.to_string());
+    f.status = Status::Untracked;
+    // Pasados los topes ni se mira el disco: solo se lista (una carpeta anidada sale con «/»).
+    if budget.files == 0 || budget.bytes == 0 {
+        f.unread = true;
+        return (!rel.ends_with('/')).then_some(f);
+    }
     let path = root.join(rel);
-    let meta = std::fs::metadata(&path).ok()?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() {
+        f.unread = true;
+        return Some(f);
+    }
     if !meta.is_file() {
         return None;
     }
-    let mut f = blank(rel.to_string());
-    f.status = Status::Untracked;
-    if meta.len() > MAX_UNTRACKED {
-        f.big = true;
+    if meta.len() > MAX_FILE || meta.len() > budget.bytes {
+        f.unread = true;
         return Some(f);
     }
     let bytes = std::fs::read(&path).ok()?;
+    budget.files -= 1;
+    budget.bytes = budget.bytes.saturating_sub(bytes.len() as u64);
     if bytes[..bytes.len().min(BINARY_SNIFF)].contains(&0) {
         f.binary = true;
         return Some(f);
@@ -334,7 +381,7 @@ fn untracked(root: &Path, rel: &str) -> Option<File> {
             kind: Kind::Added,
             old: None,
             new: Some(i as u32 + 1),
-            text: t.to_string(),
+            text: cut(t),
         })
         .collect();
     if !lines.is_empty() {
@@ -374,9 +421,18 @@ pub fn load(dir: &Path) -> Option<Diff> {
         ],
     )?;
     let mut files = parse(&String::from_utf8_lossy(&out));
+    // Un `stat` por archivo con cambios, aquí en el hilo: así la interfaz sabe sin leer nada
+    // qué tramos sin cambios se pueden abrir.
+    for f in files.iter_mut().filter(|f| f.status != Status::Deleted) {
+        f.heavy = std::fs::metadata(root.join(&f.path)).is_ok_and(|m| m.len() > MAX_FILE);
+    }
     if let Some(list) = git(&root, &["ls-files", "-z", "--others", "--exclude-standard"]) {
+        let mut budget = Budget {
+            files: MAX_UNTRACKED_FILES,
+            bytes: MAX_UNTRACKED_BYTES,
+        };
         for rel in list.split(|b| *b == 0).filter(|s| !s.is_empty()) {
-            if let Some(f) = untracked(&root, &String::from_utf8_lossy(rel)) {
+            if let Some(f) = untracked(&root, &String::from_utf8_lossy(rel), &mut budget) {
                 files.push(f);
             }
         }
@@ -661,15 +717,12 @@ index 1111111..2222222 100644
         let dir = repo();
         std::fs::write(dir.join("a.txt"), "x\n").unwrap();
         commit_all(&dir);
-        std::fs::write(
-            dir.join("grande.txt"),
-            vec![b'a'; MAX_UNTRACKED as usize + 1],
-        )
-        .unwrap();
+        std::fs::write(dir.join("grande.txt"), vec![b'a'; MAX_FILE as usize + 1]).unwrap();
         std::fs::write(dir.join("bin.dat"), b"ab\0cd").unwrap();
         let d = load(&dir).unwrap();
         let g = d.files.iter().find(|f| f.path == "grande.txt").unwrap();
-        assert!(g.big && g.hunks.is_empty());
+        // Sin leer, que no es lo mismo que grande: «mostrar» no tendría nada que enseñar.
+        assert!(g.unread && !g.big && g.hunks.is_empty());
         let b = d.files.iter().find(|f| f.path == "bin.dat").unwrap();
         assert!(b.binary && b.hunks.is_empty());
     }
@@ -841,5 +894,84 @@ index 1111111..2222222 100644
         w.get(&ctx, &a, 1, true);
         esperar(&mut w, &ctx, &a, 1);
         assert!(matches!(w.get(&ctx, &b, 1, false).0, Loaded::Pending));
+    }
+
+    #[test]
+    fn sin_seguir_con_topes() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "x\n").unwrap();
+        commit_all(&dir);
+        // Más archivos que el tope: los primeros se leen, el resto solo se lista.
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        for i in 0..MAX_UNTRACKED_FILES + 50 {
+            std::fs::write(dir.join(format!("node_modules/{i:05}.js")), "1\n").unwrap();
+        }
+        let d = load(&dir).unwrap();
+        assert_eq!(d.files.len(), MAX_UNTRACKED_FILES + 50);
+        let read = d.files.iter().filter(|f| !f.unread).count();
+        assert_eq!(read, MAX_UNTRACKED_FILES);
+        assert!(
+            d.files
+                .iter()
+                .filter(|f| f.unread)
+                .all(|f| f.hunks.is_empty())
+        );
+    }
+
+    #[test]
+    fn sin_seguir_con_tope_de_bytes() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "x\n").unwrap();
+        commit_all(&dir);
+        // Doce archivos de 1 MB justo (caben uno a uno): solo ocho entran en los 8 MB.
+        let mb: Vec<u8> = b"0123456789abcde\n".repeat(MAX_FILE as usize / 16);
+        for i in 0..12 {
+            std::fs::write(dir.join(format!("f{i:02}.txt")), &mb).unwrap();
+        }
+        let d = load(&dir).unwrap();
+        let read: u64 = d.files.iter().filter(|f| !f.unread).map(|_| MAX_FILE).sum();
+        assert_eq!(read, MAX_UNTRACKED_BYTES);
+        assert_eq!(d.files.iter().filter(|f| f.unread).count(), 4);
+    }
+
+    #[test]
+    fn enlace_sin_seguir_no_se_sigue() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "x\n").unwrap();
+        commit_all(&dir);
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("enlace")).unwrap();
+        let d = load(&dir).unwrap();
+        let f = d.files.iter().find(|f| f.path == "enlace").unwrap();
+        assert!(f.unread && f.hunks.is_empty());
+    }
+
+    #[test]
+    fn seguido_de_mas_de_un_mega_sale_grande() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "x\n").unwrap();
+        commit_all(&dir);
+        // Pocas líneas (menos de BIG_LINES) pero más de 1 MB entre todas.
+        let linea = "y".repeat(1_000);
+        let body: String = (0..1_100).map(|_| format!("{linea}\n")).collect();
+        std::fs::write(dir.join("a.txt"), body).unwrap();
+        let d = load(&dir).unwrap();
+        let f = &d.files[0];
+        assert!(f.added < BIG_LINES);
+        assert!(f.big && f.heavy);
+    }
+
+    #[test]
+    fn linea_larguisima_se_corta() {
+        let largo = "é".repeat(MAX_LINE_CHARS + 500);
+        let t = format!("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+{largo}\n");
+        let f = &parse(&t)[0];
+        let text = &f.hunks[0].lines[0].text;
+        assert_eq!(text.chars().count(), MAX_LINE_CHARS + 1);
+        assert!(text.ends_with('\u{2026}'));
+        assert_eq!(cut("corta"), "corta");
     }
 }

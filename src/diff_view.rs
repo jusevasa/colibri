@@ -32,6 +32,8 @@ pub enum Row {
     /// «Diff grande: mostrar».
     Big(usize),
     Binary(usize),
+    /// Sin seguir y sin leer (demasiado grande, fuera de los topes o un enlace): solo texto.
+    Unread(usize),
 }
 
 #[derive(Default)]
@@ -91,7 +93,7 @@ fn row_new(diff: &Diff, row: Row) -> Option<u32> {
 
 fn row_file(row: Row) -> usize {
     match row {
-        Row::File(i) | Row::Big(i) | Row::Binary(i) => i,
+        Row::File(i) | Row::Big(i) | Row::Binary(i) | Row::Unread(i) => i,
         Row::Gap { file, .. } | Row::Shown { file, .. } | Row::Line { file, .. } => file,
     }
 }
@@ -113,6 +115,10 @@ impl State {
         for (i, f) in diff.files.iter().enumerate() {
             rows.push(Row::File(i));
             if self.folded.contains(&f.path) {
+                continue;
+            }
+            if f.unread {
+                rows.push(Row::Unread(i));
                 continue;
             }
             if f.binary {
@@ -253,6 +259,8 @@ impl State {
                     self.folded.insert(f.path.clone());
                 }
             }
+            // Un archivo de más de `MAX_FILE` no se lee en el hilo de la interfaz.
+            Row::Gap { .. } if f.heavy => return,
             Row::Gap { hunk, .. } => {
                 self.opened.insert((f.path.clone(), span(&f.hunks[hunk]).0));
             }
@@ -273,16 +281,21 @@ impl State {
             Row::Big(_) => {
                 self.shown_big.insert(f.path.clone());
             }
-            Row::Binary(_) | Row::Line { .. } => return,
+            Row::Binary(_) | Row::Unread(_) | Row::Line { .. } => return,
         }
         self.valid = false;
     }
 
-    /// Texto de la línea `new` (1 = primera) del archivo en el disco; el archivo se lee una vez.
+    /// Texto de la línea `new` (1 = primera) del archivo en el disco; el archivo se lee una vez,
+    /// y no si pasa de `MAX_FILE` (pudo crecer después de `load`): se queda en blanco.
     pub fn gap_text(&mut self, diff: &Diff, file: usize, new: u32) -> String {
         let path = &diff.files[file].path;
         let lines = self.texts.entry(path.clone()).or_insert_with(|| {
-            std::fs::read(diff.root.join(path))
+            let full = diff.root.join(path);
+            if std::fs::metadata(&full).map_or(true, |m| m.len() > crate::diff::MAX_FILE) {
+                return Vec::new();
+            }
+            std::fs::read(full)
                 .map(|b| {
                     String::from_utf8_lossy(&b)
                         .lines()
@@ -678,6 +691,8 @@ fn draw_row(
             let mut tail: Vec<(String, Color32)> = Vec::new();
             if f.binary {
                 tail.push((t.diff_binary.to_string(), pal.muted));
+            } else if f.unread {
+                // Sin leer no hay cuentas: «+0 −0» diría que está vacío.
             } else {
                 tail.push((format!("+{}", f.added), pal.done));
                 tail.push((format!("\u{2212}{}", f.removed), pal.ansi[1]));
@@ -731,19 +746,29 @@ fn draw_row(
             if selected {
                 p.rect_filled(rect, 0.0, pal.selection);
             }
-            let ctx_text = &d.files[file].hunks[hunk].context;
-            let text = format!("\u{21d5}  {}   {ctx_text}", (t.diff_unchanged)(lines));
+            let f = &d.files[file];
+            let ctx_text = &f.hunks[hunk].context;
+            // Un archivo de más de 1 MB no despliega sus tramos: sin la flecha y con el motivo.
+            let text = if f.heavy {
+                format!(
+                    "   {} \u{b7} {}   {ctx_text}",
+                    (t.diff_unchanged)(lines),
+                    t.diff_unread
+                )
+            } else {
+                format!("\u{21d5}  {}   {ctx_text}", (t.diff_unchanged)(lines))
+            };
             let g = clipped(ui, text, font, pal.muted, rect.right() - 8.0 - sign_x);
             p.galley(Pos2::new(sign_x, cy - g.size().y / 2.0), g, pal.muted);
         }
-        Row::Big(_) | Row::Binary(_) => {
+        Row::Big(_) | Row::Binary(_) | Row::Unread(_) => {
             if selected {
                 p.rect_filled(rect, 0.0, pal.selection);
             }
-            let (text, color) = if matches!(row, Row::Big(_)) {
-                (t.diff_big, pal.accent)
-            } else {
-                (t.diff_binary, pal.muted)
+            let (text, color) = match row {
+                Row::Big(_) => (t.diff_big, pal.accent),
+                Row::Unread(_) => (t.diff_unread, pal.muted),
+                _ => (t.diff_binary, pal.muted),
             };
             p.text(
                 Pos2::new(sign_x, cy),
@@ -782,6 +807,8 @@ mod tests {
             status: Status::Modified,
             binary: false,
             big: false,
+            unread: false,
+            heavy: false,
             added: 0,
             removed: 0,
             hunks,
@@ -1148,6 +1175,52 @@ mod tests {
         let i = d.files.iter().position(|f| f.path == "sub/f.txt").unwrap();
         assert_eq!(s.gap_text(&d, i, 2), "dos");
         assert_eq!(s.gap_text(&d, i, 99), "");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sin_leer_es_solo_texto() {
+        let mut f = file("node_modules/x.js", vec![]);
+        f.status = Status::Untracked;
+        f.unread = true;
+        let d = diff(vec![f]);
+        let mut s = State::default();
+        assert_eq!(s.rows(&d), &[Row::File(0), Row::Unread(0)]);
+        s.sel = 1;
+        s.toggle(&d);
+        assert_eq!(s.rows(&d), &[Row::File(0), Row::Unread(0)]);
+        assert_eq!(s.sel, 1);
+    }
+
+    #[test]
+    fn tramos_de_un_archivo_pesado_no_se_abren() {
+        let mut f = file("a.rs", vec![hunk(5), hunk(60)]);
+        f.heavy = true;
+        let d = diff(vec![f]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 6;
+        assert!(matches!(s.rows(&d)[6], Row::Gap { hunk: 1, .. }));
+        s.toggle(&d);
+        assert!(s.opened.is_empty());
+        assert_eq!(s.rows(&d).len(), 11);
+    }
+
+    #[test]
+    fn tramo_de_un_archivo_de_mas_de_un_mega_no_se_lee() {
+        let dir = std::env::temp_dir().join(format!("colibri-diffview-mb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("g.txt"),
+            "x\n".repeat(crate::diff::MAX_FILE as usize),
+        )
+        .unwrap();
+        let d = Diff {
+            root: dir.clone(),
+            files: vec![file("g.txt", vec![hunk(5)])],
+        };
+        let mut s = State::default();
+        assert_eq!(s.gap_text(&d, 0, 1), "");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
