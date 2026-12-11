@@ -118,6 +118,8 @@ pub struct T {
     pub kind_current_branch: &'static str,
     /// Rama de un remoto que aún no tiene rama local.
     pub kind_remote_branch: &'static str,
+    pub kind_subcommand: &'static str,
+    pub kind_option: &'static str,
     /// Panel de detalles de las sugerencias: «alias de git checkout».
     pub detail_alias: fn(&str) -> String,
     pub detail_builtin: &'static str,
@@ -324,6 +326,8 @@ pub const ES: T = T {
     kind_branch: "Rama",
     kind_current_branch: "Rama actual",
     kind_remote_branch: "Rama remota",
+    kind_subcommand: "Subcomando",
+    kind_option: "Opción",
     detail_alias: |v| format!("alias de {v}"),
     detail_builtin: "Orden interna del shell",
     detail_entries: |n| {
@@ -461,6 +465,8 @@ pub const EN: T = T {
     kind_branch: "Branch",
     kind_current_branch: "Current branch",
     kind_remote_branch: "Remote branch",
+    kind_subcommand: "Subcommand",
+    kind_option: "Option",
     detail_alias: |v| format!("alias for {v}"),
     detail_builtin: "Shell builtin",
     detail_entries: |n| {

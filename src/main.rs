@@ -28,6 +28,7 @@ mod recent;
 mod ring;
 mod session;
 mod shell;
+mod specs;
 mod state;
 mod switch;
 mod updates;

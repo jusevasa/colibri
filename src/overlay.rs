@@ -140,6 +140,8 @@ fn kind_label(kind: crate::complete::Kind) -> &'static str {
         Kind::Branch => o.kind_branch,
         Kind::CurrentBranch => o.kind_current_branch,
         Kind::RemoteBranch => o.kind_remote_branch,
+        Kind::Subcommand => o.kind_subcommand,
+        Kind::Option => o.kind_option,
     }
 }
 
@@ -1024,7 +1026,21 @@ impl App {
                             let icon = Pos2::new(r.left() + 18.0, r.center().y);
                             if item.is_branch() {
                                 crate::branch_icon(p, icon, text);
-                            } else if item.kind == crate::complete::Kind::Command {
+                            } else if item.kind == crate::complete::Kind::Option {
+                                // Banderita: un mástil con su paño.
+                                let st = Stroke::new(1.2, text);
+                                let base = icon + Vec2::new(-3.5, 5.0);
+                                let top = icon + Vec2::new(-3.5, -5.0);
+                                p.line_segment([base, top], st);
+                                p.add(egui::Shape::convex_polygon(
+                                    vec![top, top + Vec2::new(7.5, 2.5), top + Vec2::new(0.0, 5.0)],
+                                    text,
+                                    Stroke::NONE,
+                                ));
+                            } else if matches!(
+                                item.kind,
+                                crate::complete::Kind::Command | crate::complete::Kind::Subcommand
+                            ) {
                                 // «>_» de terminal.
                                 let st = Stroke::new(1.2, text);
                                 let c = icon + Vec2::new(-3.0, 0.0);
@@ -1067,6 +1083,35 @@ impl App {
                                     add(&name[at + needle.len()..], text);
                                 }
                                 None => add(&name, text),
+                            }
+                            // Subórdenes y opciones: tras el nombre, qué hacen, en gris (como
+                            // en Warp); lo demás, su tipo a la derecha.
+                            if let Some(desc) = item.desc {
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                    r.width() - 32.0 - 60.0,
+                                );
+                                let g = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                                let name_w = g.size().x;
+                                p.galley(
+                                    Pos2::new(r.left() + 32.0, r.center().y - g.size().y / 2.0),
+                                    g,
+                                    text,
+                                );
+                                let left = r.left() + 32.0 + name_w + 10.0;
+                                let mut dj = egui::text::LayoutJob::single_section(
+                                    desc.to_string(),
+                                    egui::TextFormat::simple(small.clone(), faint),
+                                );
+                                dj.wrap = egui::text::TextWrapping::truncate_at_width(
+                                    r.right() - 10.0 - left,
+                                );
+                                let d = ui.ctx().fonts_mut(|f| f.layout_job(dj));
+                                p.galley(
+                                    Pos2::new(left, r.center().y - d.size().y / 2.0),
+                                    d,
+                                    faint,
+                                );
+                                continue;
                             }
                             let kind = kind_label(item.kind);
                             let kind_w = ui
@@ -1194,6 +1239,7 @@ impl App {
             Detail::Alias(value) => (Some((o.detail_alias)(&value)), None),
             Detail::Builtin => (Some(o.detail_builtin.to_string()), None),
             Detail::Path(path) => (None, Some(path)),
+            Detail::Description(text) => (Some(text.to_string()), None),
         };
         let id = Id::unique("complete-detail");
         egui::Area::new(id)
