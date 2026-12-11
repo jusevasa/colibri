@@ -365,10 +365,50 @@ fn finish(mut f: File, bytes: u64, out: &mut Vec<File>) {
     out.push(f);
 }
 
-/// La línea `n` (desde 1) de `path` tal como está en HEAD, entera: para copiar una línea
-/// quitada que el diff enseña cortada (`cut`). Solo se pide al copiar una así.
-pub fn head_line(root: &Path, path: &str, n: u32) -> Option<String> {
-    let out = git(root, &["show", &format!("HEAD:{path}")])?;
+/// La línea `n` (desde 1) del lado viejo de `f` tal como está en HEAD (con su nombre de
+/// antes si se renombró), entera: para copiar una línea quitada que el diff enseña cortada
+/// (`cut`). Solo se pide al copiar una así, en el hilo de la interfaz: nada si el archivo es
+/// pesado o en HEAD pasa de `MAX_FILE`, y nunca se leen más de `MAX_FILE` bytes.
+pub fn head_line(root: &Path, f: &File, n: u32) -> Option<String> {
+    use std::io::Read;
+    if f.heavy {
+        return None;
+    }
+    let from = match &f.status {
+        Status::Renamed { from } => from,
+        _ => &f.path,
+    };
+    let spec = format!("HEAD:{from}");
+    let size = git(root, &["cat-file", "-s", &spec])?;
+    let size: u64 = String::from_utf8_lossy(&size).trim().parse().ok()?;
+    if size > MAX_FILE {
+        return None;
+    }
+    let mut child = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "blob", &spec])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .map(|o| o.take(MAX_FILE).read_to_end(&mut out));
+    // Llegó al tope sin acabar (el archivo creció entre las dos llamadas): no se espera al
+    // resto.
+    if out.len() as u64 >= MAX_FILE {
+        let _ = child.kill();
+    }
+    let ok = child.wait().ok()?.success();
+    read?.ok()?;
+    if !ok {
+        return None;
+    }
     let text = String::from_utf8_lossy(&out);
     let line = text.lines().nth((n as usize).checked_sub(1)?)?;
     Some(line.trim_end_matches('\r').to_string())
@@ -1863,10 +1903,16 @@ index 1111111..2222222 100644
         std::fs::write(dir.join("a.txt"), format!("x\n{largo}\n")).unwrap();
         commit_all(&dir);
         std::fs::write(dir.join("a.txt"), "otro\n").unwrap();
-        assert_eq!(head_line(&dir, "a.txt", 2).as_deref(), Some(largo.as_str()));
-        assert_eq!(head_line(&dir, "a.txt", 1).as_deref(), Some("x"));
-        assert_eq!(head_line(&dir, "a.txt", 3), None);
-        assert_eq!(head_line(&dir, "no.txt", 1), None);
+        let f = blank("a.txt".into());
+        assert_eq!(head_line(&dir, &f, 2).as_deref(), Some(largo.as_str()));
+        assert_eq!(head_line(&dir, &f, 1).as_deref(), Some("x"));
+        assert_eq!(head_line(&dir, &f, 3), None);
+        assert_eq!(head_line(&dir, &blank("no.txt".into()), 1), None);
+        // En HEAD pasa de `MAX_FILE`: no se lee.
+        let grande = format!("{largo}\n").repeat(MAX_FILE as usize / largo.len() + 2);
+        std::fs::write(dir.join("g.txt"), &grande).unwrap();
+        commit_all(&dir);
+        assert_eq!(head_line(&dir, &blank("g.txt".into()), 1), None);
     }
 
     #[test]

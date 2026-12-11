@@ -1459,7 +1459,7 @@ impl State {
             (Some(n), _) if self.buf_line(diff, row).is_none() => {
                 Some(self.gap_text(diff, file, n))
             }
-            (None, Some(o)) => diff::head_line(&diff.root, &diff.files[file].path, o),
+            (None, Some(o)) => diff::head_line(&diff.root, &diff.files[file], o),
             _ => None,
         };
         Some(whole.filter(|w| w.starts_with(seen)).unwrap_or(text))
@@ -5225,5 +5225,68 @@ mod tests {
         // Abierto sin el teclado: se lo da, sin cerrarlo.
         assert!(hand_off(&mut tabs, 7, &ctx));
         assert!(tabs.contains_key(&7) && tabs[&7].focus);
+    }
+
+    #[test]
+    fn y_copia_entera_una_quitada_larga_de_un_renombrado() {
+        let dir = carpeta("renombrado", &[]);
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} falló");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let largo = "é".repeat(diff::MAX_LINE_CHARS + 300);
+        std::fs::write(dir.join("viejo.txt"), format!("uno\n{largo}\ntres\n")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "x"]);
+        git(&["mv", "viejo.txt", "nuevo.txt"]);
+        std::fs::write(dir.join("nuevo.txt"), "uno\ndos\ntres\n").unwrap();
+        // El diff de un renombrado con la línea 2 cambiada (como lo da `load`).
+        let mut f = file(
+            "nuevo.txt",
+            vec![Hunk {
+                old_start: 1,
+                new_start: 1,
+                new_len: 3,
+                context: String::new(),
+                lines: vec![
+                    ln(Kind::Context, Some(1), Some(1), "uno"),
+                    ln(Kind::Removed, Some(2), None, &diff::cut(&largo)),
+                    ln(Kind::Added, None, Some(2), "dos"),
+                    ln(Kind::Context, Some(3), Some(3), "tres"),
+                ],
+            }],
+        );
+        f.status = Status::Renamed {
+            from: "viejo.txt".into(),
+        };
+        let d = en(&dir, vec![f.clone()]);
+        let mut s = State::default();
+        let k = s
+            .rows(&d)
+            .iter()
+            .position(|r| matches!(r, Row::Line { line: 1, .. }))
+            .unwrap();
+        s.pick(&d, k);
+        assert_eq!(s.yank(&d), Some((largo.clone(), 1)));
+        // Un archivo pesado no se lee de HEAD: se copia lo que se ve.
+        f.heavy = true;
+        let d = en(&dir, vec![f]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, k);
+        assert_eq!(s.yank(&d), Some((diff::cut(&largo), 1)));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
