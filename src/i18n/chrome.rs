@@ -77,6 +77,12 @@ pub struct T {
     pub diff_loading: &'static str,
     /// Pie con las teclas del panel.
     pub diff_keys: &'static str,
+    /// Cabecera de un archivo con todas sus líneas cambiadas en el índice.
+    pub diff_staged: &'static str,
+    /// Cabecera de un archivo con unas líneas en el índice y otras no.
+    pub diff_partial: &'static str,
+    /// Aviso del pie cuando `s` falla: «No se pudo preparar: <primera línea del error>».
+    pub diff_stage_failed: fn(&str) -> String,
     pub diff_full: &'static str,
     pub diff_close: &'static str,
 
@@ -189,6 +195,14 @@ fn diff_files_en(n: usize) -> String {
     }
 }
 
+fn diff_stage_failed_es(err: &str) -> String {
+    format!("No se pudo preparar: {err}")
+}
+
+fn diff_stage_failed_en(err: &str) -> String {
+    format!("Could not stage: {err}")
+}
+
 fn diff_unchanged_es(n: u32) -> String {
     match n {
         1 => "1 línea sin cambios".to_string(),
@@ -272,7 +286,10 @@ pub const ES: T = T {
     diff_not_repo: "Esta carpeta no es un repositorio git",
     diff_clean: "Sin cambios",
     diff_loading: "Calculando cambios…",
-    diff_keys: "↑↓ desplazar   n p cambio   ⌘↑↓ archivo   ↵ plegar/abrir   esc volver a la terminal",
+    diff_keys: "↑↓ desplazar   n p cambio   ⌘↑↓ archivo   ↵ plegar/abrir   s preparar   c comentar   esc volver a la terminal",
+    diff_staged: "preparado",
+    diff_partial: "parcial",
+    diff_stage_failed: diff_stage_failed_es,
     diff_full: "Ampliar",
     diff_close: "Cerrar  ⌘⇧D",
 
@@ -334,7 +351,10 @@ pub const EN: T = T {
     diff_not_repo: "This folder is not a git repository",
     diff_clean: "No changes",
     diff_loading: "Computing changes…",
-    diff_keys: "↑↓ scroll   n p change   ⌘↑↓ file   ↵ fold/open   esc back to terminal",
+    diff_keys: "↑↓ scroll   n p change   ⌘↑↓ file   ↵ fold/open   s stage   c comment   esc back to terminal",
+    diff_staged: "staged",
+    diff_partial: "partial",
+    diff_stage_failed: diff_stage_failed_en,
     diff_full: "Expand",
     diff_close: "Close  ⌘⇧D",
 

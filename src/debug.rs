@@ -23,8 +23,9 @@ pub enum Step {
     /// `agents focus` (da el teclado al buscador), `agents folder` (botón de carpeta).
     Agents(String),
     /// Panel de revisión de cambios: `diff open|close|full`, `diff fold <n>` (pliega o
-    /// despliega el archivo n) y `diff gap <n>` (abre el tramo n, contando desde 0 entre
-    /// todos los tramos sin cambios).
+    /// despliega el archivo n), `diff gap <n>` (abre el tramo n, contando desde 0 entre
+    /// todos los tramos sin cambios), `diff select <n>` (elige la fila n, desde 0),
+    /// `diff extend <±n>` (como ⇧↓/⇧↑ n veces) y `diff stage` (como pulsar `s`).
     Diff(String),
     /// Dibuja los botones de las filas como si el puntero estuviera encima.
     Hover,

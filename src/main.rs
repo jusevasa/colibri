@@ -50,6 +50,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+/// Resultado de un `s` del panel de cambios: vacío mientras corre git.
+type DiffOp = Arc<std::sync::Mutex<Option<Result<(), String>>>>;
+
 const TAB_BAR_H: f32 = 38.0;
 /// Colores que se le pueden poner a una pestaña desde su menú (clic derecho).
 /// El nombre es el que se guarda en `session.toml`; el que se ve, `i18n::chrome::T::color_names`.
@@ -384,6 +387,12 @@ pub struct Win {
     /// …y la pestaña, su carpeta y su `busy` en la última pasada con el panel abierto
     /// (`None` = cerrado): al cambiar, se pide el diff aunque no haya actividad.
     diff_edge: Option<(u64, PathBuf, bool)>,
+    /// `s` en marcha: el hilo de `diff::apply_stage` deja aquí su resultado al acabar.
+    diff_op: Option<DiffOp>,
+    /// Pedir el diff en la próxima pasada aunque no haya actividad (acabó un `s`).
+    diff_kick: bool,
+    /// Aviso del pie del panel y hasta cuándo se ve.
+    diff_note: Option<(String, Instant)>,
     /// Vista previa (Quick Look) abierta desde el desplegable de carpetas.
     preview: Option<std::process::Child>,
     /// Si macOS puede mover la ventana ahora mismo (se apaga con el puntero sobre las pestañas).
@@ -463,6 +472,9 @@ impl Win {
             diff_watch: diff::Watch::new(),
             diff_shown: None,
             diff_edge: None,
+            diff_op: None,
+            diff_kick: false,
+            diff_note: None,
             preview: None,
             window_movable: None,
             term_rect: Rect::NOTHING,
@@ -1494,6 +1506,37 @@ impl App {
                     st.focus |= st.full;
                 }
             }
+            "stage" => {
+                self.diff_follow();
+                let Some((_, _, d)) = self.w.diff_shown.clone() else {
+                    eprintln!("guion: diff stage? (sin diff a la vista)");
+                    return;
+                };
+                match self.diff_state().and_then(|st| st.stage_op(&d)) {
+                    Some(op) => self.diff_stage(op),
+                    None => eprintln!("guion: diff stage? (nada que preparar en la selección)"),
+                }
+            }
+            "select" | "extend" => {
+                self.diff_follow();
+                let Some((_, _, d)) = self.w.diff_shown.clone() else {
+                    eprintln!("guion: diff {what}? (sin diff a la vista)");
+                    return;
+                };
+                let Some(st) = self.diff_state() else {
+                    eprintln!("guion: diff {what}? (panel cerrado)");
+                    return;
+                };
+                match (kind, arg.trim().parse::<isize>()) {
+                    ("select", Ok(k)) if k >= 0 => st.pick(&d, k as usize),
+                    ("extend", Ok(delta)) => st.extend(&d, delta),
+                    _ => {
+                        eprintln!("guion: diff {what}?");
+                        return;
+                    }
+                }
+                st.follow = true;
+            }
             "fold" | "gap" => {
                 self.diff_follow();
                 let (Some(n), Some((_, _, d))) = (n, self.w.diff_shown.clone()) else {
@@ -1527,6 +1570,35 @@ impl App {
         }
     }
 
+    /// `s` del panel: corre `diff::apply_stage` en un hilo de una sola vez (git puede tardar o
+    /// esperar a un candado) que deja el resultado en `diff_op` y despierta las ventanas;
+    /// `diff_poll` lo recoge. Con otro `s` en marcha no se lanza nada: dos escrituras del
+    /// índice a la vez chocarían en `index.lock`.
+    fn diff_stage(&mut self, op: diff::StageOp) {
+        if self.w.diff_op.is_some() {
+            return;
+        }
+        let Some((_, _, d)) = self.w.diff_shown.clone() else {
+            return;
+        };
+        if !d.files.iter().any(|f| f.path == op.path) {
+            return;
+        }
+        let slot: DiffOp = Default::default();
+        self.w.diff_op = Some(slot.clone());
+        std::thread::spawn(move || {
+            let file = d.files.iter().find(|f| f.path == op.path);
+            let r = file.map_or(Ok(()), |f| diff::apply_stage(&d.root, f, &op));
+            *slot.lock().unwrap() = Some(r);
+            shell::wake_all();
+        });
+    }
+
+    /// Aviso en el pie del panel de cambios durante `secs` segundos.
+    fn diff_notice(&mut self, text: String, secs: u64) {
+        self.w.diff_note = Some((text, Instant::now() + Duration::from_secs(secs)));
+    }
+
     /// Pide el diff de la pestaña activa y lo deja listo para dibujar: lo que hay, y la rama.
     /// Con un resultado nuevo, la selección se ancla a la misma línea; mientras se calcula
     /// el de la misma carpeta, se sigue viendo el anterior.
@@ -1544,7 +1616,7 @@ impl App {
         let urgent = match &self.w.diff_edge {
             None => true,
             Some((id, dir, busy)) => *id != edge.0 || *dir != edge.1 || (*busy && !edge.2),
-        };
+        } || std::mem::take(&mut self.w.diff_kick);
         self.w.diff_edge = Some(edge);
         let branch = self
             .w
@@ -3754,6 +3826,33 @@ impl shell::App for App {
         // Panel de revisión: en el mismo hueco que Puertos y Procesos o, ampliado, en el de
         // la terminal (que sigue recibiendo la salida de la pestaña).
         let diff_font = FontId::new(metrics.font.size - 1.0, metrics.font.family.clone());
+        // Acabó un `s` (su hilo despertó la ventana): el índice cambió, así que se pide el diff
+        // ya; si git falló, el pie lo dice 4 s.
+        if let Some(r) = self
+            .w
+            .diff_op
+            .as_ref()
+            .and_then(|op| op.lock().unwrap().take())
+        {
+            self.w.diff_op = None;
+            self.w.diff_kick = true;
+            if let Err(e) = r {
+                let first = e.lines().next().unwrap_or_default();
+                self.diff_notice((i18n::t().chrome.diff_stage_failed)(first), 4);
+            }
+        }
+        // El aviso del pie, mientras dure: un solo cuadro pedido para cuando caduque.
+        let now = Instant::now();
+        let diff_note = match &self.w.diff_note {
+            Some((text, until)) if *until > now => {
+                ctx.request_repaint_after(*until - now);
+                Some(text.clone())
+            }
+            _ => None,
+        };
+        if diff_note.is_none() {
+            self.w.diff_note = None;
+        }
         let diff_loaded = if self.diff_open() {
             Some(self.diff_poll(&ctx))
         } else {
@@ -3800,6 +3899,7 @@ impl shell::App for App {
                         branch.as_deref(),
                         &diff_font,
                         diff_free,
+                        diff_note.as_deref(),
                     );
                 });
             diff_rect = Some(shown.response.rect);
@@ -3877,6 +3977,7 @@ impl shell::App for App {
                         branch.as_deref(),
                         &diff_font,
                         diff_free,
+                        diff_note.as_deref(),
                     );
                 } else if let Some(s) = self.w.sessions.get_mut(self.w.active) {
                     let key = (s.id, focused);
@@ -3937,6 +4038,7 @@ impl shell::App for App {
                     st.focus |= st.full;
                 }
             }
+            diff_view::Action::Stage(op) => self.diff_stage(op),
             diff_view::Action::None => {}
         }
         if let Some((chip, rect)) = chip_clicked {

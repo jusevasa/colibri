@@ -105,10 +105,6 @@ pub struct Index {
 }
 
 /// Cuánto de un bloque o de un archivo está preparado.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "lo usa la vista en la tarea siguiente")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     None,
@@ -152,10 +148,6 @@ fn in_ranges(n: u32, mut ranges: impl Iterator<Item = (u32, u32)>) -> bool {
     ranges.any(|(start, len)| len > 0 && (start..start + len).contains(&n))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "lo usa la vista en la tarea siguiente")
-)]
 impl File {
     /// ¿La línea `line` del bloque `hunk` (del diff que se ve) está en el índice? Añadida:
     /// sí si el diff índice → árbol no la añade. Quitada: sí si el diff `HEAD` → índice la
@@ -687,10 +679,6 @@ fn raw_diff(root: &Path, extra: &[&str]) -> std::collections::HashMap<String, Ra
 }
 
 /// Qué hacer con `s`. `hunks` vacío = el archivo entero.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "lo usa la vista en la tarea siguiente")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageOp {
     pub path: String,
@@ -798,10 +786,6 @@ fn apply_hunks(root: &Path, header: &str, hunks: &[&RawHunk], reverse: bool) -> 
 /// que se solapan con ellos por el lado nuevo); si lo están todos, los quita (los bloques
 /// `HEAD` → índice que se solapan por el lado viejo). Sin seguir: se añade entero. Binarios y
 /// renombrados: solo el archivo entero. Corre git y espera: para un hilo aparte.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "lo usa la vista en la tarea siguiente")
-)]
 pub fn apply_stage(root: &Path, file: &File, op: &StageOp) -> Result<(), String> {
     let path = op.path.as_str();
     if file.status == Status::Untracked {

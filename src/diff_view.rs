@@ -3,7 +3,7 @@
 //! y un ancla que sobrevive a un diff nuevo; y `show`, que lo dibuja.
 
 use crate::config::Palette;
-use crate::diff::{Diff, File, Hunk, Kind, Loaded, Status};
+use crate::diff::{self, Diff, File, Hunk, Kind, Loaded, Stage, Status};
 use crate::i18n;
 use egui::{Align2, Color32, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -42,6 +42,9 @@ pub struct State {
     pub opened: HashSet<(String, u32)>,
     pub shown_big: HashSet<String>,
     pub sel: usize,
+    /// Otro extremo de la selección de varias líneas (⇧↑ ⇧↓), siempre en el archivo de `sel`;
+    /// `None` = solo la fila `sel`. Cualquier otro movimiento la deshace.
+    mark: Option<usize>,
     pub focus: bool,
     pub full: bool,
     /// La próxima pasada desplaza la lista para que se vea `sel` (tras moverla con el teclado
@@ -103,6 +106,21 @@ fn row_new(diff: &Diff, row: Row) -> Option<u32> {
         Row::Gap { file, hunk, .. } => gap_range(&diff.files[file], hunk).map(|g| g.0),
         _ => None,
     }
+}
+
+/// ¿Los dos diffs dan las mismas filas? Iguales salvo, quizá, en lo del índice.
+fn same_lines(a: &Diff, b: &Diff) -> bool {
+    a.root == b.root
+        && a.files.len() == b.files.len()
+        && a.files.iter().zip(&b.files).all(|(x, y)| {
+            x.path == y.path
+                && x.status == y.status
+                && x.binary == y.binary
+                && x.big == y.big
+                && x.unread == y.unread
+                && x.heavy == y.heavy
+                && x.hunks == y.hunks
+        })
 }
 
 fn row_file(row: Row) -> usize {
@@ -189,6 +207,9 @@ impl State {
             if self.sel >= self.rows.len() {
                 self.sel = self.rows.len().saturating_sub(1);
             }
+            if self.mark.is_some_and(|m| m >= self.rows.len()) {
+                self.mark = None;
+            }
         }
         &self.rows
     }
@@ -225,6 +246,7 @@ impl State {
 
     /// Suelta filas y texto leído de los tramos (lo pesado), sin tocar las anclas guardadas.
     pub fn shed(&mut self) {
+        self.mark = None;
         self.rows = Vec::new();
         self.texts = HashMap::new();
         self.valid = false;
@@ -234,6 +256,17 @@ impl State {
     /// la línea elegida sigue siendo la misma y lo que se estaba viendo no se mueve en
     /// pantalla aunque cambien filas por encima.
     pub fn replace(&mut self, old: Option<&Diff>, new: &Diff) {
+        // Solo cambió el índice (un `s`, un `git add` desde la terminal): las filas son las
+        // mismas y se quedan elegida, selección y vista tal cual. Anclar movería la fila
+        // elegida si es la añadida tras una quitada (las dos se anclan a la misma línea nueva).
+        if let Some(o) = old
+            && same_lines(o, new)
+        {
+            self.parked = None;
+            self.invalidate();
+            self.rows(new);
+            return;
+        }
         let old_sel = self.sel;
         let view = view_row(old_sel, self.offset, self.row_h, self.wheel);
         // Las anclas se toman con el diff viejo y sus filas al día (un plegado reciente las
@@ -249,11 +282,23 @@ impl State {
             (None, Some(p)) => p,
             (None, None) => (None, None),
         };
+        // El otro extremo de la selección, anclado igual (preparar un bloque trae un diff
+        // nuevo y la selección sigue ahí para quitarlo con otra `s`).
+        let mark_anchor = match (old, self.mark.take()) {
+            (Some(o), Some(m)) => self.anchor_at(o, m),
+            _ => None,
+        };
         self.invalidate();
         let anchored = sel_anchor.is_some();
         match sel_anchor {
             Some(a) => self.restore(new, a),
             None => self.sel = self.sel.min(self.rows(new).len().saturating_sub(1)),
+        }
+        if let Some(a) = mark_anchor
+            && let Some(m) = self.find(new, &a)
+            && self.rows.get(self.sel).map(|&r| row_file(r)) == Some(row_file(self.rows[m]))
+        {
+            self.mark = Some(m);
         }
         let new_view = if view == old_sel {
             anchored.then_some(self.sel)
@@ -304,6 +349,7 @@ impl State {
     }
 
     pub fn next_change(&mut self, diff: &Diff, forward: bool) {
+        self.mark = None;
         self.rows(diff);
         let is_change = |row: Row| match row {
             Row::Line { file, hunk, line } => {
@@ -325,6 +371,7 @@ impl State {
     }
 
     pub fn next_file(&mut self, diff: &Diff, forward: bool) {
+        self.mark = None;
         self.rows(diff);
         let heads = |k: &usize| matches!(self.rows[*k], Row::File(_));
         let target = if forward {
@@ -338,14 +385,85 @@ impl State {
     }
 
     pub fn step(&mut self, diff: &Diff, delta: isize) {
+        self.mark = None;
         let len = self.rows(diff).len();
         let last = len.saturating_sub(1) as isize;
         self.sel = (self.sel as isize + delta).clamp(0, last) as usize;
     }
 
+    /// Elige la fila `k` sola (clic, guion): deshace la selección de varias líneas.
+    pub fn pick(&mut self, diff: &Diff, k: usize) {
+        self.mark = None;
+        self.sel = k.min(self.rows(diff).len().saturating_sub(1));
+    }
+
+    /// ⇧↑ ⇧↓: amplía la selección desde la fila elegida sin salir de su archivo (ni subir a
+    /// su cabecera, salvo que se empezara en ella).
+    pub fn extend(&mut self, diff: &Diff, delta: isize) {
+        let len = self.rows(diff).len();
+        if len == 0 {
+            return;
+        }
+        let mark = self.mark.unwrap_or(self.sel).min(len - 1);
+        let fi = row_file(self.rows[mark]);
+        let mut lo = mark;
+        while lo > 0 && row_file(self.rows[lo - 1]) == fi {
+            lo -= 1;
+        }
+        // `lo` es la cabecera del archivo
+        if lo != mark {
+            lo += 1;
+        }
+        let mut hi = mark;
+        while hi + 1 < len && row_file(self.rows[hi + 1]) == fi {
+            hi += 1;
+        }
+        self.mark = Some(mark);
+        self.sel = (self.sel as isize + delta).clamp(lo as isize, hi as isize) as usize;
+    }
+
+    /// Filas elegidas, de menor a mayor (una sola: las dos iguales).
+    pub fn selection(&self) -> (usize, usize) {
+        let m = self.mark.unwrap_or(self.sel);
+        (m.min(self.sel), m.max(self.sel))
+    }
+
+    /// Lo que haría `s` ahora: los bloques que toca la selección, o el archivo entero si
+    /// incluye su cabecera (o una fila sin líneas: binario, sin leer, diff grande). En un
+    /// tramo sin cambios, nada.
+    pub fn stage_op(&mut self, diff: &Diff) -> Option<diff::StageOp> {
+        let (a, b) = self.selection();
+        let picked = self.rows(diff).get(a..=b)?;
+        let f = diff.files.get(row_file(*picked.first()?))?;
+        let whole = picked.iter().any(|r| {
+            matches!(
+                r,
+                Row::File(_) | Row::Binary(_) | Row::Unread(_) | Row::Big(_)
+            )
+        });
+        let mut hunks: Vec<usize> = picked
+            .iter()
+            .filter_map(|r| match r {
+                Row::Line { hunk, .. } => Some(*hunk),
+                _ => None,
+            })
+            .collect();
+        hunks.dedup();
+        if whole {
+            hunks.clear();
+        } else if hunks.is_empty() {
+            return None;
+        }
+        Some(diff::StageOp {
+            path: f.path.clone(),
+            hunks,
+        })
+    }
+
     /// Enter/clic sobre la fila elegida: pliega el archivo, abre o cierra un tramo,
     /// muestra un diff grande.
     pub fn toggle(&mut self, diff: &Diff) {
+        self.mark = None;
         let sel = self.sel;
         let Some(&row) = self.rows(diff).get(sel) else {
             return;
@@ -411,11 +529,13 @@ impl State {
 }
 
 /// Lo que pide el panel a la ventana tras dibujarse.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     None,
     Close,
     ToggleFull,
+    /// `s`: preparar o quitar del índice (lo corre la ventana en un hilo).
+    Stage(diff::StageOp),
 }
 
 /// El foco de egui que toma el panel mientras tiene el teclado.
@@ -441,31 +561,38 @@ fn clipped(
 }
 
 /// Teclas del panel con el foco: las consume para que no lleguen a la terminal.
-fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) {
+fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) -> Action {
     let none = Modifiers::NONE;
     let cmd = Modifiers::COMMAND;
-    let (file_up, file_down, up, down, next, prev, enter, esc) = ui.input_mut(|i| {
-        // Primero con ⌘: `consume_key` sin modificadores no las tomaría, pero así es claro.
-        let file_up = i.consume_key(cmd, Key::ArrowUp);
-        let file_down = i.consume_key(cmd, Key::ArrowDown);
-        (
-            file_up,
-            file_down,
-            i.count_and_consume_key(none, Key::ArrowUp),
-            i.count_and_consume_key(none, Key::ArrowDown),
-            i.count_and_consume_key(none, Key::N),
-            i.count_and_consume_key(none, Key::P),
-            i.consume_key(none, Key::Enter),
-            i.consume_key(none, Key::Escape),
-        )
-    });
+    let shift = Modifiers::SHIFT;
+    let (file_up, file_down, ext_up, ext_down, up, down, next, prev, enter, esc, stage) = ui
+        .input_mut(|i| {
+            // Primero con ⌘ y con ⇧: el patrón sin modificadores no mira ⇧ y se las llevaría.
+            let file_up = i.consume_key(cmd, Key::ArrowUp);
+            let file_down = i.consume_key(cmd, Key::ArrowDown);
+            let ext_up = i.count_and_consume_key(shift, Key::ArrowUp);
+            let ext_down = i.count_and_consume_key(shift, Key::ArrowDown);
+            (
+                file_up,
+                file_down,
+                ext_up,
+                ext_down,
+                i.count_and_consume_key(none, Key::ArrowUp),
+                i.count_and_consume_key(none, Key::ArrowDown),
+                i.count_and_consume_key(none, Key::N),
+                i.count_and_consume_key(none, Key::P),
+                i.consume_key(none, Key::Enter),
+                i.consume_key(none, Key::Escape),
+                i.consume_key(none, Key::S),
+            )
+        });
     if esc {
         // Devuelve el teclado a la terminal; ampliado, además la vuelve a enseñar.
         state.focus = false;
         state.full = false;
     }
     let Some(d) = diff else {
-        return;
+        return Action::None;
     };
     let before = state.sel;
     if file_up {
@@ -476,6 +603,9 @@ fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) {
     }
     if up + down > 0 {
         state.step(d, down as isize - up as isize);
+    }
+    if ext_up + ext_down > 0 {
+        state.extend(d, ext_down as isize - ext_up as isize);
     }
     for _ in 0..next {
         state.next_change(d, true);
@@ -490,9 +620,14 @@ fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) {
         state.follow = true;
         state.wheel = false;
     }
+    match state.stage_op(d).filter(|_| stage) {
+        Some(op) => Action::Stage(op),
+        None => Action::None,
+    }
 }
 
-/// El panel de revisión: cabecera, lista de filas y pie con las teclas.
+/// El panel de revisión: cabecera, lista de filas y pie con las teclas (o `notice`).
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     pal: &Palette,
@@ -501,6 +636,7 @@ pub fn show(
     branch: Option<&str>,
     font: &FontId,
     free: bool,
+    notice: Option<&str>,
 ) -> Action {
     let t = &i18n::t().chrome;
     let full = ui.max_rect();
@@ -550,31 +686,40 @@ pub fn show(
             m.surrender_focus(keys_id);
         }
     });
-    if active {
-        keys(ui, state, diff);
-    }
+    let key_action = if active {
+        keys(ui, state, diff)
+    } else {
+        Action::None
+    };
     let head = Rect::from_min_size(full.min, Vec2::new(full.width(), HEAD_H));
     let foot = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - FOOT_H), full.max);
     let body = Rect::from_min_max(head.left_bottom(), foot.right_top());
-    let action = header(ui, pal, head, diff, branch);
+    let action = match header(ui, pal, head, diff, branch) {
+        Action::None => key_action,
+        a => a,
+    };
 
-    // Pie con las teclas.
+    // Pie con las teclas o, mientras dure, un aviso (un `s` que falló).
     let p = ui.painter();
     p.line_segment(
         [foot.left_top(), foot.right_top()],
         Stroke::new(1.0, pal.border),
     );
+    let (foot_text, foot_color) = match notice {
+        Some(n) => (n, pal.fg),
+        None => (t.diff_keys, pal.muted),
+    };
     let keys_g = clipped(
         ui,
-        t.diff_keys.to_string(),
+        foot_text.to_string(),
         &FontId::proportional(11.0),
-        pal.muted,
+        foot_color,
         foot.width() - 28.0,
     );
     ui.painter().galley(
         Pos2::new(foot.left() + 14.0, foot.center().y - keys_g.size().y / 2.0),
         keys_g,
-        pal.muted,
+        foot_color,
     );
 
     let message = match loaded {
@@ -739,6 +884,7 @@ fn rows_ui(
         crate::shell::animating(ui.ctx());
     }
     let mut clicked = None;
+    let (sel_lo, sel_hi) = state.selection();
     let out = ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // El desplazamiento anclado cae fuera de los límites del cuadro anterior (las filas
@@ -757,14 +903,14 @@ fn rows_ui(
                 if resp.clicked() {
                     clicked = Some(k);
                 }
-                let selected = k == state.sel && active;
+                let selected = active && (sel_lo..=sel_hi).contains(&k);
                 draw_row(ui, pal, state, d, row, rect, selected, font, &bold, cw, t);
             }
         })
     });
     state.offset = out.inner.state.clamped_offset().y;
     if let Some(k) = clicked {
-        state.sel = k;
+        state.pick(d, k);
         state.wheel = false;
         if let Some(&row) = state.rows(d).get(k)
             && matches!(row, Row::File(_) | Row::Gap { .. } | Row::Big(_))
@@ -797,7 +943,8 @@ fn draw_row(
     let sign_x = num_r + cw;
     let text_x = sign_x + 2.0 * cw;
     let text_w = rect.right() - 8.0 - text_x;
-    let line = |num: Option<u32>, sign: &str, text: &str, color: Option<Color32>| {
+    let dot_font = FontId::proportional((font.size * 0.55).round());
+    let line = |num: Option<u32>, sign: &str, text: &str, color: Option<Color32>, staged: bool| {
         if let Some(c) = color {
             p.rect_filled(rect, 0.0, c.gamma_multiply(0.12));
         }
@@ -815,6 +962,16 @@ fn draw_row(
                 n.to_string(),
                 font.clone(),
                 pal.muted,
+            );
+        }
+        // En el índice: un punto entre el número y el signo.
+        if staged {
+            p.text(
+                Pos2::new(num_r + cw * 0.55, cy),
+                Align2::CENTER_CENTER,
+                "\u{25cf}",
+                dot_font.clone(),
+                pal.accent,
             );
         }
         if let Some(c) = color {
@@ -853,6 +1010,11 @@ fn draw_row(
             } else {
                 tail.push((format!("+{}", f.added), pal.done));
                 tail.push((format!("\u{2212}{}", f.removed), pal.ansi[1]));
+            }
+            match f.stage() {
+                Stage::Full => tail.push((t.diff_staged.to_string(), pal.muted)),
+                Stage::Partial => tail.push((t.diff_partial.to_string(), pal.muted)),
+                Stage::None => {}
             }
             let galleys: Vec<_> = tail
                 .into_iter()
@@ -893,11 +1055,12 @@ fn draw_row(
                 Kind::Removed => ("\u{2212}", Some(pal.ansi[1])),
                 Kind::Context => ("", None),
             };
-            line(l.new, sign, &l.text, color);
+            let staged = l.kind != Kind::Context && d.files[file].line_staged(hunk, k);
+            line(l.new, sign, &l.text, color, staged);
         }
         Row::Shown { file, new } => {
             let text = state.gap_text(d, file, new);
-            line(Some(new), "", &text, None);
+            line(Some(new), "", &text, None, false);
         }
         Row::Gap { file, hunk, lines } => {
             if selected {
@@ -1486,5 +1649,116 @@ mod tests {
         assert_eq!(s.sel, k);
         assert_eq!(s.pending_offset, Some(400.0));
         assert_eq!(*s.rows(&d).last().unwrap(), Row::File(1));
+    }
+
+    // Filas de `dos_archivos`: 0 File(0), 1 tramo, 2..=5 bloque 0, 6 tramo, 7..=10 bloque 1,
+    // 11 File(1), 12..=15 bloque de b.rs.
+
+    #[test]
+    fn extender_no_sale_del_archivo() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 10; // última línea de a.rs
+        s.extend(&d, 3);
+        assert_eq!(s.selection(), (10, 10));
+        s.extend(&d, -20);
+        // hacia arriba, hasta la primera fila de a.rs bajo su cabecera
+        assert_eq!(s.selection(), (1, 10));
+    }
+
+    #[test]
+    fn moverse_deshace_la_seleccion() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 2;
+        s.extend(&d, 2);
+        assert_eq!(s.selection(), (2, 4));
+        s.step(&d, 1);
+        let (a, b) = s.selection();
+        assert_eq!(a, b);
+        assert_eq!(a, 5);
+    }
+
+    #[test]
+    fn stage_op_de_un_rango_toma_sus_bloques() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 3;
+        s.extend(&d, 5);
+        assert_eq!(
+            s.stage_op(&d),
+            Some(diff::StageOp {
+                path: "a.rs".into(),
+                hunks: vec![0, 1]
+            })
+        );
+        // una sola línea: solo su bloque
+        s.step(&d, 0);
+        assert_eq!(s.stage_op(&d).map(|o| o.hunks), Some(vec![1]));
+    }
+
+    #[test]
+    fn stage_op_en_cabecera_es_el_archivo() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 0;
+        assert_eq!(
+            s.stage_op(&d),
+            Some(diff::StageOp {
+                path: "a.rs".into(),
+                hunks: vec![]
+            })
+        );
+    }
+
+    #[test]
+    fn stage_op_en_tramo_es_none() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 1;
+        assert_eq!(s.stage_op(&d), None);
+    }
+
+    #[test]
+    fn la_seleccion_sobrevive_a_un_diff_nuevo() {
+        // `s` trae un diff con el mismo árbol y otro índice: la selección sigue para poder
+        // quitar lo que se acaba de preparar con otra `s`.
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 3;
+        s.extend(&d, 5);
+        s.replace(Some(&d), &dos_archivos());
+        assert_eq!(s.selection(), (3, 8));
+    }
+
+    #[test]
+    fn solo_cambia_el_indice_y_la_fila_no_se_mueve() {
+        // Elegida la añadida de un «− x / + y»: su ancla (línea nueva 1) es también la de la
+        // quitada de encima, y un diff nuevo la subiría una fila. Tras un `s` las filas son
+        // las mismas: se queda donde estaba.
+        let h = Hunk {
+            old_start: 1,
+            new_start: 1,
+            new_len: 1,
+            context: String::new(),
+            lines: vec![
+                ln(Kind::Removed, Some(1), None, "x"),
+                ln(Kind::Added, None, Some(1), "y"),
+            ],
+        };
+        let d = diff(vec![file("a.rs", vec![h])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.sel = 2;
+        let mut otro = d.clone();
+        otro.files[0].index.staged_header = "diff --git a/a.rs b/a.rs\n".into();
+        s.replace(Some(&d), &otro);
+        assert_eq!(s.sel, 2);
     }
 }
