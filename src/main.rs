@@ -11,6 +11,11 @@ mod config;
 mod dashboard;
 mod debug;
 mod diff;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "lo usa el panel en la tarea siguiente")
+)]
+mod diff_edit;
 mod diff_view;
 mod disk;
 mod drag;
