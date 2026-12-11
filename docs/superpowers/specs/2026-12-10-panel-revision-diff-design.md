@@ -23,10 +23,11 @@ acaba de escribir.
 ## Qué se ve
 
 Un panel a la derecha de la terminal (en el lado contrario al de los agentes), redimensionable,
-que se puede ampliar a toda la zona de la terminal. Ocupa el mismo hueco que Puertos y Procesos y
-se excluye con ellos: abrir el diff los oculta y abrir cualquiera de ellos cierra el diff
-(*decisión propia*: dos paneles apilados en el mismo lado dejarían la terminal demasiado
-estrecha). El cuadro de uso a toda la ventana (⌘⇧U) se dibuja por encima del panel ampliado:
+que se puede ampliar a toda la zona de la terminal. Ocupa el mismo hueco que Puertos y Procesos:
+en una pestaña con el diff abierto, el diff ocupa ese hueco (Puertos y Procesos, que son de toda
+la app, no se cierran: solo no se ven en esa pestaña), y abrir Puertos o Procesos estando en ella
+cierra su diff (*decisión propia*: dos paneles apilados en el mismo lado dejarían la terminal
+demasiado estrecha). El cuadro de uso a toda la ventana (⌘⇧U) se dibuja por encima del panel ampliado:
 
 ```
  ⑂ main  ~/Desktop/proyects/colibri       21 archivos +3148 −175   ⤢  ✕
@@ -61,8 +62,14 @@ estrecha). El cuadro de uso a toda la ventana (⌘⇧U) se dibuja por encima del
 - **Atajo** para abrir y cerrar: `toggle_diff`, por defecto `cmd+shift+d` (libre hoy), en
   `config.rs`, la barra de menús (Visualización) y la paleta.
 
-El panel muestra el repositorio de la carpeta de la **pestaña activa**; al cambiar de pestaña
-cambia con ella. Fuera de un repositorio dice «Esta carpeta no es un repositorio git»; sin
+**El panel es de cada pestaña** (pedido por la persona el 2026-12-11, tras probar la fase 1, en la
+que era uno para toda la app). Cada pestaña recuerda si su panel está abierto o cerrado, si está
+ampliado, qué archivos y tramos tiene plegados o desplegados y por dónde iba; al volver a ella se
+encuentra igual, con la misma línea a la vista. Abrirlo en una pestaña no lo abre en las demás ni en
+otras ventanas, y una pestaña que pasa a otra ventana se lo lleva. Solo se calcula el diff de la
+pestaña activa: las de fondo guardan su estado de vista, pero no el diff ni lo leído para los tramos,
+ni lanzan consultas; al volver se recalcula al momento. Cerrar una pestaña suelta todo lo de su panel.
+El panel muestra el repositorio de la carpeta de su pestaña. Fuera de un repositorio dice «Esta carpeta no es un repositorio git»; sin
 cambios, «Sin cambios».
 
 ## Qué se compara
@@ -179,11 +186,14 @@ Se consideraron tres caminos:
   sustituyen ese archivo (los demás sí).
 - Cerrar el panel, cambiar de pestaña o salir con cambios sin guardar pregunta antes.
 
-## Fases (un PR cada una, útil por sí sola)
+## Fases (cada una útil por sí sola)
 
 1. **Solo lectura**: `diff.rs` (datos, parseo, límites), panel con cabecera, archivos
    plegables, tramos plegados y desplegables, ampliar y cerrar, caja `± N +A −B` pulsable,
-   atajo, menú y paleta, `↑ ↓ n p ⌘↑ ⌘↓`.
+   atajo, menú y paleta, `↑ ↓ n p ⌘↑ ⌘↓`, y **un panel por pestaña**.
+
+Todas las fases van en la misma rama (`feat/panel-diff`) y se fusionan a `main` juntas
+(decisión de la persona, 2026-12-11), en vez de un PR por fase.
 2. **Acciones**: `s` preparar / quitar, marca «preparado», `c` comentar al agente, selección
    de varias líneas.
 3. **Resaltado** con tree-sitter.
