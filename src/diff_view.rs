@@ -592,10 +592,19 @@ impl State {
     /// vuelve a pasar el diff por `merge` en cuanto `Watch::seen()` lo pasa, aunque el diff no
     /// haya cambiado (una consulta en marcha al guardar pudo leer ya lo guardado, y la que se
     /// pidió después da lo mismo y no sube la versión).
-    pub fn held_since(&self) -> Option<u64> {
+    /// Solo cuentan las de `root` (las de otra carpeta no se mezclan con su diff) y, de las
+    /// que ya no se pudieron soltar (`tried`), las que vuelven a estar sin cambios (se
+    /// sueltan aunque el archivo no salga en el diff).
+    pub fn held_since(&self, root: &Path) -> Option<u64> {
         self.edits
             .values()
-            .filter_map(|e| e.hold.as_ref().filter(|h| !h.tried).map(|h| h.launched))
+            .filter(|e| e.root == root)
+            .filter_map(|e| {
+                e.hold
+                    .as_ref()
+                    .filter(|h| !h.tried || !e.buf.dirty())
+                    .map(|h| h.launched)
+            })
             .min()
     }
 
@@ -3858,20 +3867,20 @@ mod tests {
         s.pick(&d, 4);
         assert!(s.start_edit(&d, None));
         s.edit(&d, EditOp::Insert("x".into()));
-        assert_eq!(s.held_since(), None);
+        assert_eq!(s.held_since(&dir), None);
         assert!(matches!(s.save_current(&d), Ok(Some(_))));
-        let held = s.held_since().expect("espera tras guardar");
+        let held = s.held_since(&dir).expect("espera tras guardar");
         let mut b = bloque(5);
         b.lines[2].text = "l6x".into();
         let d2 = en(&dir, vec![file("a.rs", vec![b])]);
         // La de antes del guardado (o la misma de antes, con `seen` sin pasar): sigue.
         let m = s.merge(Arc::new(d2.clone()), held);
         assert_eq!(m.files[0], d.files[0]);
-        assert!(s.held_since().is_some());
+        assert!(s.held_since(&dir).is_some());
         // El mismo diff, con `seen` ya después del guardado: se suelta.
         let m = s.merge(Arc::new(d2.clone()), held + 1);
         assert_eq!(*m, d2);
-        assert_eq!(s.held_since(), None);
+        assert_eq!(s.held_since(&dir), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3913,7 +3922,65 @@ mod tests {
         let vacio = en(&dir, vec![]);
         let m = s.merge(Arc::new(vacio), u64::MAX);
         assert_eq!(m.files.len(), 1);
-        assert_eq!(s.held_since(), None);
+        assert_eq!(s.held_since(&dir), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Guardado, «y» antes de que llegue el diff, el diff llega sin el archivo (la espera se
+    /// marca) y luego ⌘Z: sin cambios, la espera vuelve a contar y se suelta.
+    #[test]
+    fn espera_marcada_que_queda_limpia_se_suelta() {
+        let dir = carpeta("espera-limpia", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, None));
+        s.edit(&d, EditOp::Insert("x".into()));
+        assert!(matches!(s.save_current(&d), Ok(Some(_))));
+        s.edit(&d, EditOp::Insert("y".into()));
+        let vacio = Arc::new(en(&dir, vec![]));
+        s.merge(vacio.clone(), u64::MAX);
+        assert_eq!(s.held_since(&dir), None);
+        s.edit(&d, EditOp::Undo);
+        assert!(s.unsaved().is_empty());
+        assert!(s.held_since(&dir).is_some());
+        // Lo que haría `diff_poll`: mezclar mientras `held_since` lo pida, unas pocas veces.
+        let mut mezclas = 0;
+        while s.held_since(&dir).is_some_and(|l| u64::MAX > l) && mezclas < 10 {
+            let m = s.merge(vacio.clone(), u64::MAX);
+            assert!(m.files.is_empty());
+            mezclas += 1;
+        }
+        assert_eq!(mezclas, 1);
+        assert_eq!(s.held_since(&dir), None);
+        assert!(s.edits.iter().all(|(_, e)| e.hold.is_none()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Guardado en A y la pestaña pasa a B durante la espera: B no pide mezclar cada pasada.
+    #[test]
+    fn espera_de_otra_carpeta_no_pide_mezclar() {
+        let a = carpeta("espera-a", &[("a.rs", &lineas(20))]);
+        let b = carpeta("espera-b", &[("a.rs", &lineas(20))]);
+        let da = en(&a, vec![file("a.rs", vec![bloque(5)])]);
+        let db = Arc::new(en(&b, vec![file("a.rs", vec![bloque(5)])]));
+        let mut s = State::default();
+        s.rows(&da);
+        s.pick(&da, 4);
+        assert!(s.start_edit(&da, None));
+        s.edit(&da, EditOp::Insert("x".into()));
+        assert!(matches!(s.save_current(&da), Ok(Some(_))));
+        s.merge(db.clone(), u64::MAX);
+        assert_eq!(s.held_since(&b), None);
+        assert!(s.held_since(&a).is_some());
+        let mut mezclas = 0;
+        while s.held_since(&b).is_some() && mezclas < 10 {
+            s.merge(db.clone(), u64::MAX);
+            mezclas += 1;
+        }
+        assert_eq!(mezclas, 0);
+        std::fs::remove_dir_all(&a).ok();
+        std::fs::remove_dir_all(&b).ok();
     }
 }

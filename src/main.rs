@@ -1783,7 +1783,7 @@ impl App {
                 let watched = self.w.diff_watch.seen();
                 let held = self
                     .diff_ref()
-                    .and_then(|st| st.held_since())
+                    .and_then(|st| st.held_since(&d.root))
                     .is_some_and(|l| watched > l);
                 let d = match &self.w.diff_shown {
                     Some((_, _, shown)) if seen == Some(version) && !held => shown.clone(),
