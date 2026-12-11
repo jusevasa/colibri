@@ -436,7 +436,7 @@ pub fn offer(
     // Subórdenes y opciones descritas (`specs`), como en Warp. Si nada coincide, lo de
     // siempre (archivos, ramas).
     if !t.command
-        && let Some(word) = git_word(line, shell_alias, &mut |name| git.alias(cwd, name))
+        && let Some(word) = spec_word(line, shell_alias, &mut |name| git.alias(cwd, name))
     {
         let whole = t.clone().whole();
         let items = spec_items(&whole, &word);
@@ -664,50 +664,51 @@ fn split_words(line: &str) -> Vec<&str> {
     out
 }
 
-/// Qué es la palabra que se escribe en una orden de git, si `specs` la describe.
+/// Qué es la palabra que se escribe en una orden descrita en `specs` (git, brew, pnpm,
+/// yarn, docker, podman).
 #[derive(Clone, PartialEq, Debug)]
-pub enum GitWord {
-    /// La suborden (`git ch`).
-    Sub,
+pub enum SpecWord {
+    /// La suborden (`git ch`, `brew ins`).
+    Sub { command: String },
     /// Una opción (empieza por `-`) de esta suborden, ya sin alias.
-    Opt(String),
+    Opt { command: String, sub: String },
 }
 
-/// Si la última palabra de `line` es la suborden de git o una opción de una suborden que
-/// `specs` describe, siguiendo los alias del shell (`gco -`) y los de git (`git co -`).
-pub fn git_word(
+/// Si la última palabra de `line` es la suborden de una orden que `specs` describe, o una
+/// opción de una de sus subórdenes, siguiendo los alias del shell (`gco -`) y, en git, los
+/// de git (`git co -`).
+pub fn spec_word(
     line: &str,
     shell_alias: &dyn Fn(&str) -> Option<String>,
     git_alias: &mut dyn FnMut(&str) -> Option<String>,
-) -> Option<GitWord> {
+) -> Option<SpecWord> {
     let expanded = expand_alias(last_command(line), shell_alias);
     let mut words = split_words(&expanded);
     let current = words.pop()?;
     let mut it = words.into_iter();
-    if it.next()? != "git" {
-        return None;
-    }
+    let command = it.next()?.to_string();
+    crate::specs::table(&command)?;
     let mut sub = None;
     let mut rest = Vec::new();
     while let Some(w) = it.next() {
         if sub.is_some() {
             rest.push(w);
-        } else if w == "-C" || w == "-c" {
+        } else if crate::specs::takes_value(&command, w) {
             it.next();
         } else if !w.starts_with('-') {
             sub = Some(w);
         }
     }
     let Some(sub) = sub else {
-        // Las opciones generales de git no se describen.
-        return (!current.starts_with('-')).then_some(GitWord::Sub);
+        // Las opciones generales no se describen.
+        return (!current.starts_with('-')).then_some(SpecWord::Sub { command });
     };
     if !current.starts_with('-') || rest.contains(&"--") {
         return None;
     }
-    let name = match crate::specs::git_sub(sub) {
+    let name = match crate::specs::sub(&command, sub) {
         Some(_) => sub.to_string(),
-        None => {
+        None if command == "git" => {
             let value = git_alias(sub)?;
             let first = value.split_whitespace().next()?;
             if first.starts_with('!') {
@@ -715,13 +716,14 @@ pub fn git_word(
             }
             first.to_string()
         }
+        None => return None,
     };
-    crate::specs::git_sub(&name).map(|_| GitWord::Opt(name))
+    crate::specs::sub(&command, &name).map(|_| SpecWord::Opt { command, sub: name })
 }
 
-/// Subórdenes u opciones de git que empiezan por lo escrito, en el orden de `specs` (las
-/// más usadas primero), con su descripción.
-pub fn spec_items(t: &Target, word: &GitWord) -> Vec<Item> {
+/// Subórdenes u opciones que empiezan por lo escrito, en el orden de `specs` (las más
+/// usadas primero), con su descripción.
+pub fn spec_items(t: &Target, word: &SpecWord) -> Vec<Item> {
     let described = |name: &str, kind, desc| Item {
         name: name.to_string(),
         kind,
@@ -729,12 +731,13 @@ pub fn spec_items(t: &Target, word: &GitWord) -> Vec<Item> {
         desc: Some(crate::specs::desc(desc)),
     };
     match word {
-        GitWord::Sub => crate::specs::GIT
+        SpecWord::Sub { command } => crate::specs::table(command)
+            .unwrap_or_default()
             .iter()
             .filter(|s| s.name.starts_with(&t.prefix))
             .map(|s| described(s.name, Kind::Subcommand, s.desc))
             .collect(),
-        GitWord::Opt(sub) => crate::specs::git_sub(sub)
+        SpecWord::Opt { command, sub } => crate::specs::sub(command, sub)
             .map(|s| {
                 s.options
                     .iter()
@@ -1186,25 +1189,36 @@ mod tests {
     }
 
     #[test]
-    fn subordenes_y_opciones_de_git() {
+    fn subordenes_y_opciones_descritas() {
         let no = |_: &str| None;
-        let word = |line: &str| git_word(line, &no, &mut |_: &str| None);
-        assert_eq!(word("git ch"), Some(GitWord::Sub));
-        assert_eq!(word("git "), Some(GitWord::Sub));
-        assert_eq!(word("git -C x sta"), Some(GitWord::Sub));
-        assert_eq!(word("git commit --am"), Some(GitWord::Opt("commit".into())));
-        // Siguiendo los alias del shell y los de git.
+        let word = |line: &str| spec_word(line, &no, &mut |_: &str| None);
+        let sub = |c: &str| Some(SpecWord::Sub { command: c.into() });
+        let opt = |c: &str, s: &str| {
+            Some(SpecWord::Opt {
+                command: c.into(),
+                sub: s.into(),
+            })
+        };
+        assert_eq!(word("git ch"), sub("git"));
+        assert_eq!(word("git "), sub("git"));
+        assert_eq!(word("git -C x sta"), sub("git"));
+        assert_eq!(word("git commit --am"), opt("git", "commit"));
+        assert_eq!(word("brew ins"), sub("brew"));
+        assert_eq!(word("docker --context x p"), sub("docker"));
+        assert_eq!(word("podman run --r"), opt("podman", "run"));
+        assert_eq!(word("pnpm add -D"), opt("pnpm", "add"));
+        assert_eq!(word("yarn add --d"), opt("yarn", "add"));
+        // Siguiendo los alias del shell y, en git, los de git.
         let shell = |n: &str| (n == "gco").then(|| "git checkout".to_string());
         assert_eq!(
-            git_word("gco -", &shell, &mut |_: &str| None),
-            Some(GitWord::Opt("checkout".into()))
+            spec_word("gco -", &shell, &mut |_: &str| None),
+            opt("git", "checkout")
         );
         let mut co = |n: &str| (n == "co").then(|| "checkout -q".to_string());
-        assert_eq!(
-            git_word("git co -b", &no, &mut co),
-            Some(GitWord::Opt("checkout".into()))
-        );
-        // Ni argumentos, ni opciones generales, ni tras `--`, ni otras órdenes.
+        assert_eq!(spec_word("git co -b", &no, &mut co), opt("git", "checkout"));
+        let mut co = |n: &str| (n == "co").then(|| "checkout -q".to_string());
+        assert_eq!(spec_word("brew co -", &no, &mut co), None);
+        // Ni argumentos, ni opciones generales, ni tras `--`, ni órdenes sin tabla.
         assert_eq!(word("git commit x"), None);
         assert_eq!(word("git -"), None);
         assert_eq!(word("git add -- -x"), None);
@@ -1239,6 +1253,8 @@ mod tests {
             replacement(&target("git ch").unwrap(), &subs[0]),
             "checkout "
         );
+        assert_eq!(items("podman run --r")[0].name, "--rm");
+        assert_eq!(items("brew ins")[0].name, "install");
     }
 
     #[test]

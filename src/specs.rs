@@ -23,9 +23,45 @@ pub fn desc(d: (&'static str, &'static str)) -> &'static str {
     }
 }
 
-/// Una suborden de git por su nombre.
-pub fn git_sub(name: &str) -> Option<&'static Sub> {
-    GIT.iter().find(|s| s.name == name)
+/// Las subórdenes descritas de una orden (`podman` comparte las de `docker`).
+pub fn table(command: &str) -> Option<&'static [Sub]> {
+    Some(match command {
+        "git" => GIT,
+        "brew" => BREW,
+        "pnpm" => PNPM,
+        "yarn" => YARN,
+        "docker" | "podman" => DOCKER,
+        _ => return None,
+    })
+}
+
+/// Una suborden de una orden por su nombre.
+pub fn sub(command: &str, name: &str) -> Option<&'static Sub> {
+    table(command)?.iter().find(|s| s.name == name)
+}
+
+/// Opciones generales (antes de la suborden) que llevan un valor detrás: ese valor no es
+/// la suborden (`git -C carpeta status`, `docker --context x ps`).
+pub fn takes_value(command: &str, option: &str) -> bool {
+    match command {
+        "git" => matches!(option, "-C" | "-c"),
+        "docker" | "podman" => matches!(
+            option,
+            "-c" | "--context" | "-H" | "--host" | "--config" | "-l" | "--log-level"
+        ),
+        "pnpm" => matches!(option, "-C" | "--dir" | "--filter" | "-F"),
+        "yarn" => matches!(option, "--cwd"),
+        _ => false,
+    }
+}
+
+/// Atajo para la tabla de una suborden sin opciones descritas.
+const fn s(name: &'static str, es: &'static str, en: &'static str) -> Sub {
+    Sub {
+        name,
+        desc: (es, en),
+        options: &[],
+    }
 }
 
 const fn o(names: &'static [&'static str], es: &'static str, en: &'static str) -> Opt {
@@ -760,3 +796,762 @@ pub static GIT: &[Sub] = &[
         ],
     },
 ];
+
+/// Homebrew.
+pub static BREW: &[Sub] = &[
+    Sub {
+        name: "install",
+        desc: ("Instala una fórmula o un cask", "Install a formula or cask"),
+        options: &[
+            o(&["--cask"], "Instala un cask (app)", "Install a cask"),
+            o(&["--formula"], "Instala una fórmula", "Install a formula"),
+            o(
+                &["-f", "--force"],
+                "Instala aunque ya esté",
+                "Install even if already installed",
+            ),
+            o(
+                &["--HEAD"],
+                "Desde la rama principal del proyecto",
+                "Install the HEAD version",
+            ),
+            o(
+                &["-v", "--verbose"],
+                "Muestra todo lo que hace",
+                "Print the verification and post-install steps",
+            ),
+        ],
+    },
+    Sub {
+        name: "upgrade",
+        desc: (
+            "Actualiza lo instalado",
+            "Upgrade outdated formulae and casks",
+        ),
+        options: &[
+            o(&["--cask"], "Solo casks", "Only upgrade casks"),
+            o(&["--formula"], "Solo fórmulas", "Only upgrade formulae"),
+            o(
+                &["--greedy"],
+                "También casks que se actualizan solos",
+                "Also upgrade auto-updating casks",
+            ),
+            o(
+                &["-n", "--dry-run"],
+                "Muestra qué haría",
+                "Show what would be upgraded",
+            ),
+        ],
+    },
+    s(
+        "update",
+        "Actualiza Homebrew y la lista de fórmulas",
+        "Fetch the newest version of Homebrew and all formulae",
+    ),
+    Sub {
+        name: "uninstall",
+        desc: (
+            "Desinstala una fórmula o un cask",
+            "Uninstall a formula or cask",
+        ),
+        options: &[
+            o(&["--cask"], "Un cask", "Treat all arguments as casks"),
+            o(
+                &["--zap"],
+                "Borra también sus archivos de apoyo",
+                "Remove all files associated with a cask",
+            ),
+            o(
+                &["-f", "--force"],
+                "Borra todas las versiones",
+                "Delete all installed versions",
+            ),
+        ],
+    },
+    Sub {
+        name: "search",
+        desc: ("Busca fórmulas y casks", "Search for formulae and casks"),
+        options: &[
+            o(&["--cask"], "Solo casks", "Only search casks"),
+            o(&["--formula"], "Solo fórmulas", "Only search formulae"),
+        ],
+    },
+    Sub {
+        name: "list",
+        desc: ("Lista lo instalado", "List installed formulae and casks"),
+        options: &[
+            o(&["--cask"], "Solo casks", "Only list casks"),
+            o(&["--formula"], "Solo fórmulas", "Only list formulae"),
+            o(
+                &["--versions"],
+                "Con sus versiones",
+                "Show the version numbers",
+            ),
+        ],
+    },
+    s(
+        "info",
+        "Información de una fórmula o un cask",
+        "Display information about a formula or cask",
+    ),
+    Sub {
+        name: "outdated",
+        desc: (
+            "Lista lo que tiene versión nueva",
+            "List outdated formulae and casks",
+        ),
+        options: &[o(
+            &["--greedy"],
+            "También casks que se actualizan solos",
+            "Also include auto-updating casks",
+        )],
+    },
+    Sub {
+        name: "cleanup",
+        desc: (
+            "Borra versiones viejas y descargas",
+            "Remove old versions and cached downloads",
+        ),
+        options: &[
+            o(
+                &["-n", "--dry-run"],
+                "Muestra qué borraría",
+                "Show what would be removed",
+            ),
+            o(
+                &["--prune"],
+                "Borra descargas más viejas que N días",
+                "Remove cache files older than N days",
+            ),
+        ],
+    },
+    s(
+        "doctor",
+        "Busca problemas en la instalación",
+        "Check your system for potential problems",
+    ),
+    s(
+        "services",
+        "Gestiona servicios en segundo plano",
+        "Manage background services",
+    ),
+    s(
+        "tap",
+        "Añade un repositorio de fórmulas",
+        "Tap a formula repository",
+    ),
+    s(
+        "untap",
+        "Quita un repositorio de fórmulas",
+        "Remove a tapped repository",
+    ),
+    s(
+        "reinstall",
+        "Desinstala e instala de nuevo",
+        "Uninstall and then reinstall",
+    ),
+    s(
+        "pin",
+        "Fija la versión (no se actualiza)",
+        "Pin a formula so it is not upgraded",
+    ),
+    s("unpin", "Deja que se actualice", "Unpin a formula"),
+    s(
+        "link",
+        "Enlaza los archivos de una fórmula",
+        "Symlink a formula's files",
+    ),
+    s(
+        "unlink",
+        "Quita los enlaces de una fórmula",
+        "Remove a formula's symlinks",
+    ),
+    s("deps", "Muestra las dependencias", "Show dependencies"),
+    s(
+        "uses",
+        "Qué depende de una fórmula",
+        "Show formulae that depend on a formula",
+    ),
+    s(
+        "leaves",
+        "Lo instalado de lo que nada depende",
+        "List installed formulae that are not dependencies",
+    ),
+    s(
+        "autoremove",
+        "Quita dependencias que ya nadie usa",
+        "Uninstall unused dependencies",
+    ),
+    s(
+        "bundle",
+        "Instala desde un Brewfile",
+        "Install from a Brewfile",
+    ),
+    s(
+        "home",
+        "Abre la web de una fórmula",
+        "Open a formula's homepage",
+    ),
+    s("edit", "Edita una fórmula", "Edit a formula"),
+    s(
+        "config",
+        "Muestra la configuración de Homebrew",
+        "Show Homebrew and system configuration",
+    ),
+    s(
+        "trust",
+        "Confía en un tap de terceros",
+        "Trust a third-party tap",
+    ),
+];
+
+/// pnpm.
+pub static PNPM: &[Sub] = &[
+    Sub {
+        name: "install",
+        desc: (
+            "Instala las dependencias del proyecto",
+            "Install all dependencies",
+        ),
+        options: &[
+            o(
+                &["--frozen-lockfile"],
+                "Falla si el lockfile no está al día",
+                "Fail if the lockfile needs updates",
+            ),
+            o(
+                &["-P", "--prod"],
+                "Solo las de producción",
+                "Only production dependencies",
+            ),
+            o(
+                &["--offline"],
+                "Sin red, solo la caché",
+                "Use only the store, no network",
+            ),
+            o(
+                &["-r", "--recursive"],
+                "En todos los paquetes del workspace",
+                "In every workspace package",
+            ),
+        ],
+    },
+    Sub {
+        name: "add",
+        desc: ("Añade una dependencia", "Add a package"),
+        options: &[
+            o(
+                &["-D", "--save-dev"],
+                "Como dependencia de desarrollo",
+                "Save to devDependencies",
+            ),
+            o(
+                &["-O", "--save-optional"],
+                "Como dependencia opcional",
+                "Save to optionalDependencies",
+            ),
+            o(
+                &["-E", "--save-exact"],
+                "Con la versión exacta",
+                "Save the exact version",
+            ),
+            o(&["-g", "--global"], "Global", "Install globally"),
+            o(
+                &["-w", "--workspace-root"],
+                "En la raíz del workspace",
+                "Add to the workspace root",
+            ),
+        ],
+    },
+    Sub {
+        name: "remove",
+        desc: ("Quita una dependencia", "Remove a package"),
+        options: &[o(&["-g", "--global"], "Global", "Remove a global package")],
+    },
+    Sub {
+        name: "update",
+        desc: ("Actualiza dependencias", "Update packages"),
+        options: &[
+            o(
+                &["-L", "--latest"],
+                "A la última versión, ignorando rangos",
+                "Update to the latest version",
+            ),
+            o(
+                &["-i", "--interactive"],
+                "Elige cuáles",
+                "Choose which to update",
+            ),
+            o(
+                &["-r", "--recursive"],
+                "En todos los paquetes del workspace",
+                "In every workspace package",
+            ),
+        ],
+    },
+    Sub {
+        name: "run",
+        desc: (
+            "Ejecuta un script de package.json",
+            "Run a package.json script",
+        ),
+        options: &[
+            o(
+                &["-r", "--recursive"],
+                "En todos los paquetes del workspace",
+                "In every workspace package",
+            ),
+            o(&["--parallel"], "En paralelo", "Run in parallel"),
+            o(
+                &["--if-present"],
+                "Sin error si no existe",
+                "No error if the script is missing",
+            ),
+        ],
+    },
+    s("dev", "Ejecuta el script dev", "Run the dev script"),
+    s("build", "Ejecuta el script build", "Run the build script"),
+    s("test", "Ejecuta el script test", "Run the test script"),
+    s("start", "Ejecuta el script start", "Run the start script"),
+    s(
+        "exec",
+        "Ejecuta una orden con las dependencias en el PATH",
+        "Execute a command with dependencies on PATH",
+    ),
+    s(
+        "dlx",
+        "Descarga y ejecuta un paquete sin instalarlo",
+        "Fetch and run a package without installing",
+    ),
+    s(
+        "create",
+        "Crea un proyecto desde una plantilla",
+        "Create a project from a starter kit",
+    ),
+    s("init", "Crea un package.json", "Create a package.json"),
+    s(
+        "outdated",
+        "Lista dependencias con versión nueva",
+        "Check for outdated packages",
+    ),
+    s(
+        "list",
+        "Lista las dependencias instaladas",
+        "List installed packages",
+    ),
+    s(
+        "why",
+        "Por qué está instalado un paquete",
+        "Show why a package is installed",
+    ),
+    s(
+        "audit",
+        "Busca vulnerabilidades",
+        "Check for known vulnerabilities",
+    ),
+    s(
+        "store",
+        "Gestiona el almacén de paquetes",
+        "Manage the package store",
+    ),
+    s("publish", "Publica el paquete", "Publish a package"),
+    s("link", "Enlaza un paquete local", "Link a local package"),
+];
+
+/// Yarn.
+pub static YARN: &[Sub] = &[
+    s(
+        "install",
+        "Instala las dependencias del proyecto",
+        "Install all dependencies",
+    ),
+    Sub {
+        name: "add",
+        desc: ("Añade una dependencia", "Add a package"),
+        options: &[
+            o(
+                &["-D", "--dev"],
+                "Como dependencia de desarrollo",
+                "Save to devDependencies",
+            ),
+            o(
+                &["-P", "--peer"],
+                "Como dependencia peer",
+                "Save to peerDependencies",
+            ),
+            o(
+                &["-O", "--optional"],
+                "Como dependencia opcional",
+                "Save to optionalDependencies",
+            ),
+            o(
+                &["-E", "--exact"],
+                "Con la versión exacta",
+                "Save the exact version",
+            ),
+        ],
+    },
+    s("remove", "Quita una dependencia", "Remove a package"),
+    Sub {
+        name: "upgrade",
+        desc: ("Actualiza dependencias", "Upgrade packages"),
+        options: &[o(
+            &["-L", "--latest"],
+            "A la última versión, ignorando rangos",
+            "Upgrade to the latest version",
+        )],
+    },
+    s(
+        "up",
+        "Actualiza dependencias (Yarn 2+)",
+        "Upgrade packages (Yarn 2+)",
+    ),
+    s(
+        "run",
+        "Ejecuta un script de package.json",
+        "Run a package.json script",
+    ),
+    s("dev", "Ejecuta el script dev", "Run the dev script"),
+    s("build", "Ejecuta el script build", "Run the build script"),
+    s("test", "Ejecuta el script test", "Run the test script"),
+    s("start", "Ejecuta el script start", "Run the start script"),
+    s(
+        "dlx",
+        "Descarga y ejecuta un paquete sin instalarlo",
+        "Run a package without installing it",
+    ),
+    s(
+        "exec",
+        "Ejecuta una orden con las dependencias en el PATH",
+        "Execute a shell command",
+    ),
+    s(
+        "create",
+        "Crea un proyecto desde una plantilla",
+        "Create a project from a starter kit",
+    ),
+    s("init", "Crea un package.json", "Create a package.json"),
+    s(
+        "why",
+        "Por qué está instalado un paquete",
+        "Show why a package is installed",
+    ),
+    s(
+        "outdated",
+        "Lista dependencias con versión nueva",
+        "Check for outdated packages",
+    ),
+    s(
+        "workspace",
+        "Ejecuta una orden en un paquete del workspace",
+        "Run a command in a workspace",
+    ),
+    s(
+        "workspaces",
+        "Órdenes sobre todos los workspaces",
+        "Commands for all workspaces",
+    ),
+    s("cache", "Gestiona la caché", "Manage the cache"),
+    s(
+        "global",
+        "Paquetes globales (Yarn 1)",
+        "Global packages (Yarn 1)",
+    ),
+    s("publish", "Publica el paquete", "Publish a package"),
+    s("link", "Enlaza un paquete local", "Link a local package"),
+];
+
+/// Docker (y Podman, que acepta las mismas órdenes).
+pub static DOCKER: &[Sub] = &[
+    Sub {
+        name: "ps",
+        desc: ("Lista los contenedores", "List containers"),
+        options: &[
+            o(
+                &["-a", "--all"],
+                "También los parados",
+                "Show all containers",
+            ),
+            o(&["-q", "--quiet"], "Solo los ids", "Only display IDs"),
+            o(
+                &["-f", "--filter"],
+                "Filtra por una condición",
+                "Filter output",
+            ),
+        ],
+    },
+    Sub {
+        name: "run",
+        desc: (
+            "Crea y arranca un contenedor",
+            "Create and run a new container",
+        ),
+        options: &[
+            o(
+                &["-d", "--detach"],
+                "En segundo plano",
+                "Run in the background",
+            ),
+            o(
+                &["-it"],
+                "Interactivo con terminal",
+                "Interactive with a TTY",
+            ),
+            o(
+                &["--rm"],
+                "Lo borra al terminar",
+                "Remove the container when it exits",
+            ),
+            o(&["-p", "--publish"], "Publica un puerto", "Publish a port"),
+            o(
+                &["-v", "--volume"],
+                "Monta un volumen",
+                "Bind mount a volume",
+            ),
+            o(
+                &["-e", "--env"],
+                "Fija una variable de entorno",
+                "Set an environment variable",
+            ),
+            o(&["--name"], "Le da un nombre", "Assign a name"),
+            o(
+                &["--network"],
+                "Lo conecta a una red",
+                "Connect to a network",
+            ),
+            o(
+                &["-w", "--workdir"],
+                "Carpeta de trabajo dentro",
+                "Working directory inside the container",
+            ),
+            o(
+                &["--entrypoint"],
+                "Cambia el punto de entrada",
+                "Override the entrypoint",
+            ),
+        ],
+    },
+    Sub {
+        name: "exec",
+        desc: (
+            "Ejecuta una orden en un contenedor en marcha",
+            "Execute a command in a running container",
+        ),
+        options: &[
+            o(
+                &["-it"],
+                "Interactivo con terminal",
+                "Interactive with a TTY",
+            ),
+            o(&["-u", "--user"], "Como este usuario", "Run as this user"),
+            o(
+                &["-w", "--workdir"],
+                "Carpeta de trabajo dentro",
+                "Working directory inside the container",
+            ),
+            o(
+                &["-e", "--env"],
+                "Fija una variable de entorno",
+                "Set an environment variable",
+            ),
+        ],
+    },
+    Sub {
+        name: "build",
+        desc: ("Construye una imagen", "Build an image"),
+        options: &[
+            o(
+                &["-t", "--tag"],
+                "Nombre y etiqueta de la imagen",
+                "Name and tag the image",
+            ),
+            o(
+                &["-f", "--file"],
+                "Usa este Dockerfile",
+                "Path to the Dockerfile",
+            ),
+            o(&["--no-cache"], "Sin usar la caché", "Do not use the cache"),
+            o(
+                &["--build-arg"],
+                "Fija un argumento de construcción",
+                "Set a build-time variable",
+            ),
+            o(
+                &["--platform"],
+                "Para esta plataforma",
+                "Set the target platform",
+            ),
+            o(&["--target"], "Hasta esta etapa", "Build up to this stage"),
+        ],
+    },
+    Sub {
+        name: "logs",
+        desc: (
+            "Muestra la salida de un contenedor",
+            "Fetch the logs of a container",
+        ),
+        options: &[
+            o(
+                &["-f", "--follow"],
+                "Sigue la salida en vivo",
+                "Follow log output",
+            ),
+            o(
+                &["-n", "--tail"],
+                "Solo las últimas líneas",
+                "Number of lines from the end",
+            ),
+            o(&["-t", "--timestamps"], "Con la hora", "Show timestamps"),
+            o(&["--since"], "Desde un momento", "Show logs since a time"),
+        ],
+    },
+    Sub {
+        name: "images",
+        desc: ("Lista las imágenes", "List images"),
+        options: &[
+            o(
+                &["-a", "--all"],
+                "También las intermedias",
+                "Show all images",
+            ),
+            o(&["-q", "--quiet"], "Solo los ids", "Only display IDs"),
+        ],
+    },
+    s("pull", "Descarga una imagen", "Download an image"),
+    s("push", "Sube una imagen", "Upload an image"),
+    s(
+        "start",
+        "Arranca contenedores parados",
+        "Start stopped containers",
+    ),
+    Sub {
+        name: "stop",
+        desc: ("Para contenedores", "Stop running containers"),
+        options: &[o(
+            &["-t", "--time"],
+            "Segundos de espera antes de matarlo",
+            "Seconds to wait before killing",
+        )],
+    },
+    s("restart", "Reinicia contenedores", "Restart containers"),
+    Sub {
+        name: "rm",
+        desc: ("Borra contenedores", "Remove containers"),
+        options: &[
+            o(
+                &["-f", "--force"],
+                "También los que están en marcha",
+                "Force removal of running containers",
+            ),
+            o(
+                &["-v", "--volumes"],
+                "Y sus volúmenes anónimos",
+                "Remove anonymous volumes",
+            ),
+        ],
+    },
+    Sub {
+        name: "rmi",
+        desc: ("Borra imágenes", "Remove images"),
+        options: &[o(
+            &["-f", "--force"],
+            "Aunque las use un contenedor",
+            "Force removal",
+        )],
+    },
+    s(
+        "compose",
+        "Gestiona aplicaciones de varios contenedores",
+        "Manage multi-container applications",
+    ),
+    s("kill", "Mata contenedores", "Kill running containers"),
+    s(
+        "inspect",
+        "Muestra los detalles de un objeto",
+        "Display detailed information",
+    ),
+    s(
+        "cp",
+        "Copia archivos entre contenedor y equipo",
+        "Copy files between container and host",
+    ),
+    s(
+        "tag",
+        "Pone otro nombre a una imagen",
+        "Create a tag for an image",
+    ),
+    s(
+        "login",
+        "Inicia sesión en un registro",
+        "Log in to a registry",
+    ),
+    s(
+        "logout",
+        "Cierra sesión en un registro",
+        "Log out from a registry",
+    ),
+    s("network", "Gestiona las redes", "Manage networks"),
+    s("volume", "Gestiona los volúmenes", "Manage volumes"),
+    s(
+        "container",
+        "Gestiona los contenedores",
+        "Manage containers",
+    ),
+    s("image", "Gestiona las imágenes", "Manage images"),
+    Sub {
+        name: "system",
+        desc: (
+            "Gestiona el sistema (espacio, limpieza)",
+            "Manage the system (disk usage, prune)",
+        ),
+        options: &[],
+    },
+    s("stats", "Uso de recursos en vivo", "Live resource usage"),
+    s(
+        "top",
+        "Procesos de un contenedor",
+        "Running processes of a container",
+    ),
+    s(
+        "info",
+        "Información del sistema",
+        "Display system-wide information",
+    ),
+    s("version", "Muestra la versión", "Show the version"),
+    s(
+        "machine",
+        "Gestiona la máquina virtual (Podman)",
+        "Manage the virtual machine (Podman)",
+    ),
+    s("pod", "Gestiona pods (Podman)", "Manage pods (Podman)"),
+];
+
+#[cfg(test)]
+mod tests {
+    /// Las tablas están bien escritas: sin subórdenes repetidas, opciones que empiezan por
+    /// `-` y textos en los dos idiomas.
+    #[test]
+    fn tablas_bien_formadas() {
+        for command in ["git", "brew", "pnpm", "yarn", "docker", "podman"] {
+            let table = super::table(command).unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for sub in table {
+                assert!(seen.insert(sub.name), "{command} {} repetida", sub.name);
+                assert!(!sub.desc.0.is_empty() && !sub.desc.1.is_empty());
+                let mut names = std::collections::HashSet::new();
+                for opt in sub.options {
+                    assert!(!opt.desc.0.is_empty() && !opt.desc.1.is_empty());
+                    for name in opt.names {
+                        assert!(name.starts_with('-'), "{command} {} {name}", sub.name);
+                        assert!(
+                            names.insert(*name),
+                            "{command} {} {name} repetida",
+                            sub.name
+                        );
+                    }
+                }
+            }
+        }
+        assert!(super::table("npm").is_none());
+    }
+}
