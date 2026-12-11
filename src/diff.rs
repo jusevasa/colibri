@@ -507,8 +507,13 @@ impl Watch {
                     let diff = load(&dir).map(Arc::new);
                     {
                         let mut r = result.lock().unwrap();
-                        let version = r.1 + 1;
-                        *r = (dir, version, diff);
+                        // Un resultado igual al anterior no sube la versión: la interfaz no
+                        // rehace sus filas ni vuelve a leer los tramos abiertos (con un agente
+                        // trabajando, cada 3 s aunque no toque archivos).
+                        if r.1 == 0 || r.0 != dir || r.2 != diff {
+                            let version = r.1 + 1;
+                            *r = (dir, version, diff);
+                        }
                     }
                     running.store(false, Ordering::Relaxed);
                     crate::shell::wake_all();
@@ -825,7 +830,8 @@ index 1111111..2222222 100644
         assert!(matches!(l, Loaded::Ready(_)));
         assert_eq!(v, v2);
         assert!(!w.running.load(Ordering::Relaxed));
-        // Urgente: sí se lanza, y la versión sube al llegar.
+        // Urgente: sí se lanza, y la versión sube al llegar (con algo nuevo que ver).
+        std::fs::write(dir.join("a.txt"), "uno\ndos\n").unwrap();
         w.get(&ctx, &dir, 2, true);
         for _ in 0..500 {
             if w.get(&ctx, &dir, 2, false).1 > v {
@@ -845,6 +851,8 @@ index 1111111..2222222 100644
         let mut w = Watch::new();
         w.get(&ctx, &dir, 1, true);
         let (_, v) = esperar(&mut w, &ctx, &dir, 1);
+        // Un editor externo no deja salida en la pestaña.
+        std::fs::write(dir.join("a.txt"), "uno\ndos\n").unwrap();
         w.get(&ctx, &dir, 1, true);
         for _ in 0..500 {
             if w.get(&ctx, &dir, 1, false).1 > v {
@@ -864,6 +872,7 @@ index 1111111..2222222 100644
         let mut w = Watch::new();
         w.get(&ctx, &dir, 1, true);
         let (_, v) = esperar(&mut w, &ctx, &dir, 1);
+        std::fs::write(dir.join("a.txt"), "uno\ndos\n").unwrap();
         // Simula un hilo en curso: la petición urgente no lanza nada, pero se recuerda.
         w.running.store(true, Ordering::Relaxed);
         w.get(&ctx, &dir, 1, true);
@@ -894,6 +903,28 @@ index 1111111..2222222 100644
         w.get(&ctx, &a, 1, true);
         esperar(&mut w, &ctx, &a, 1);
         assert!(matches!(w.get(&ctx, &b, 1, false).0, Loaded::Pending));
+    }
+
+    #[test]
+    fn un_resultado_igual_no_sube_la_version() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "uno\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut w = Watch::new();
+        w.get(&ctx, &dir, 1, true);
+        let (_, v) = esperar(&mut w, &ctx, &dir, 1);
+        // Urgente y con actividad nueva, pero nada cambió en el disco.
+        w.get(&ctx, &dir, 2, true);
+        assert!(w.running.load(Ordering::Relaxed));
+        for _ in 0..500 {
+            if !w.running.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!w.running.load(Ordering::Relaxed));
+        assert_eq!(w.get(&ctx, &dir, 2, false).1, v);
     }
 
     #[test]
