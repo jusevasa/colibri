@@ -5,7 +5,7 @@
 //! `COLIBRI_LANG=es|en` lo fuerza para probar.
 //!
 //! Los textos van en un struct por zona de la interfaz (`menu`, `overlay`, `chrome`,
-//! `agents`, `term`), cada uno con sus constantes `ES` y `EN`: si a un idioma le falta un
+//! `agents`, `term`, `usage`), cada uno con sus constantes `ES` y `EN`: si a un idioma le falta un
 //! texto, no compila. Los que llevan datos (plurales, «hace 3 min») son funciones, para
 //! que cada idioma ordene las palabras a su manera. Un idioma nuevo es otra constante en
 //! cada archivo de esta carpeta y una rama en `pick`.
@@ -18,6 +18,7 @@ pub mod chrome;
 pub mod menu;
 pub mod overlay;
 pub mod term;
+pub mod usage;
 
 use std::sync::OnceLock;
 
@@ -33,6 +34,7 @@ pub struct Texts {
     pub chrome: chrome::T,
     pub agents: agents::T,
     pub term: term::T,
+    pub usage: usage::T,
 }
 
 static ES: Texts = Texts {
@@ -41,6 +43,7 @@ static ES: Texts = Texts {
     chrome: chrome::ES,
     agents: agents::ES,
     term: term::ES,
+    usage: usage::ES,
 };
 
 static EN: Texts = Texts {
@@ -49,6 +52,7 @@ static EN: Texts = Texts {
     chrome: chrome::EN,
     agents: agents::EN,
     term: term::EN,
+    usage: usage::EN,
 };
 
 static LANG: OnceLock<Lang> = OnceLock::new();

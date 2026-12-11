@@ -63,6 +63,21 @@ impl Switch {
     }
 }
 
+impl Switch {
+    /// Desde el hilo: espera `period` esté como esté (apagado también) y vuelve antes si lo
+    /// encienden o se le pide. Para hilos que, apagados, aún tienen algo que hacer más tarde
+    /// (`usage` suelta lo leído pasado un rato).
+    pub fn wait_for(&self, period: Duration) {
+        let state = self.state();
+        let mut state = self
+            .changed
+            .wait_timeout_while(state, period, |s| !s.poked)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        state.poked = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Switch;
@@ -131,6 +146,31 @@ mod tests {
         assert!(
             llega(ms(500), || trabajos.load(Ordering::SeqCst) == 3),
             "al volver a encender"
+        );
+    }
+
+    #[test]
+    fn apagado_espera_con_plazo_y_vuelve_al_encender() {
+        let sw = Switch::default();
+        let t = Instant::now();
+        sw.wait_for(Duration::from_millis(50));
+        assert!(
+            t.elapsed() >= Duration::from_millis(50),
+            "agota el plazo apagado"
+        );
+        assert!(t.elapsed() < Duration::from_secs(2));
+
+        let sw = Arc::new(Switch::default());
+        let s2 = sw.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            s2.set(true);
+        });
+        let t = Instant::now();
+        sw.wait_for(Duration::from_secs(10));
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "al encender vuelve antes"
         );
     }
 }

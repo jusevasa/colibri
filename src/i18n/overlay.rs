@@ -30,6 +30,7 @@ pub struct T {
     pub restart: &'static str,
     pub history: &'static str,
     pub claude_sessions: &'static str,
+    pub agent_usage: &'static str,
     /// «Ir a: <pestaña>».
     pub go_to: fn(&str) -> String,
     // Paleta de comandos: buscador.
@@ -254,6 +255,7 @@ pub const ES: T = T {
     restart: "Reiniciar Colibrí con la última compilación",
     history: "Historial de comandos",
     claude_sessions: "Retomar sesión de Claude…",
+    agent_usage: "Uso de agentes",
     go_to: go_to_es,
     palette_placeholder: "Escribe un comando o el nombre de una pestaña",
     no_results: "Sin resultados",
@@ -393,6 +395,7 @@ pub const EN: T = T {
     restart: "Restart Colibrí with Latest Build",
     history: "Command History",
     claude_sessions: "Resume Claude Session…",
+    agent_usage: "Agent Usage",
     go_to: go_to_en,
     palette_placeholder: "Type a command or a tab name",
     no_results: "No results",
