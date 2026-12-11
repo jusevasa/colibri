@@ -105,6 +105,9 @@ pub struct Index {
     /// Lo mismo del diff `HEAD` → índice (o árbol vacío → índice, sin commits).
     pub staged_header: String,
     pub staged: Vec<RawHunk>,
+    /// Solo en un renombrado: cabecera de la ruta vieja en el diff `HEAD` → índice (sin
+    /// emparejar renombres). No vacía: el índice ya la tiene borrada.
+    pub from_staged_header: String,
 }
 
 /// Cuánto de un bloque o de un archivo está preparado.
@@ -166,6 +169,11 @@ impl File {
         match (l.kind, l.old, l.new) {
             (Kind::Added, _, Some(n)) => {
                 !in_ranges(n, ix.unstaged.iter().map(|r| (r.new_start, r.new_len)))
+            }
+            // Sin emparejar renombres, el diff crudo no tiene las líneas viejas de un
+            // renombrado: están quitadas si el índice ya borró la ruta vieja.
+            (Kind::Removed, Some(_), _) if matches!(self.status, Status::Renamed { .. }) => {
+                !ix.from_staged_header.is_empty()
             }
             (Kind::Removed, Some(m), _) => {
                 in_ranges(m, ix.staged.iter().map(|r| (r.old_start, r.old_len)))
@@ -665,6 +673,11 @@ pub fn load(dir: &Path) -> Option<Diff> {
             f.index.staged_header = header;
             f.index.staged = hunks;
         }
+        if let Status::Renamed { from } = &f.status
+            && let Some((_, header, _)) = staged.files.get(from)
+        {
+            f.index.from_staged_header = header.clone();
+        }
     }
     // Un `stat` por archivo con cambios, aquí en el hilo: así la interfaz sabe sin leer nada
     // qué tramos sin cambios se pueden abrir.
@@ -883,7 +896,14 @@ fn fresh(root: &Path, file: &File, paths: &[&str], has_head: bool) -> Result<(),
         None => header.is_empty() && hunks.is_empty(),
     };
     let ix = &file.index;
-    if same(&unstaged, &ix.unstaged_header, &ix.unstaged)
+    let from_same = match &file.status {
+        Status::Renamed { from } => {
+            staged.files.get(from).map_or("", |f| f.1.as_str()) == ix.from_staged_header
+        }
+        _ => true,
+    };
+    if from_same
+        && same(&unstaged, &ix.unstaged_header, &ix.unstaged)
         && same(&staged, &ix.staged_header, &ix.staged)
     {
         Ok(())
@@ -906,9 +926,18 @@ fn stage_paths(
     let ix = &file.index;
     if whole {
         if file.stage() != Stage::Full {
-            let mut args = vec!["add", "-A", "--"];
-            args.extend_from_slice(paths);
-            return git_write(root, &args, None);
+            // Tras `git mv` la ruta vieja ya no está ni en el índice ni en el disco: un
+            // pathspec que no casa con nada hace fallar a `add`, así que se añade solo la
+            // nueva y el borrado de la vieja se anota aparte (sin error si ya está).
+            git_write(root, &["add", "-A", "--", path], None)?;
+            if let Status::Renamed { from } = &file.status {
+                git_write(
+                    root,
+                    &["rm", "--cached", "-q", "--ignore-unmatch", "--", from],
+                    None,
+                )?;
+            }
+            return Ok(());
         }
         if !has_head {
             return git_write(root, &["rm", "--cached", "-q", "--", path], None);
@@ -1620,6 +1649,75 @@ index 1111111..2222222 100644
     #[test]
     fn renombrado_y_reescrito_con_copias_se_prepara() {
         renombrado_y_reescrito(Some(("diff.renames", "copies")));
+    }
+
+    /// Repo con `q.txt` (20 líneas) renombrado a `p.txt` con dos líneas cambiadas.
+    fn renombrado_con_cambios() -> (PathBuf, Limpiar) {
+        let dir = repo();
+        let g = Limpiar(dir.clone());
+        std::fs::write(dir.join("q.txt"), lineas(20)).unwrap();
+        commit_all(&dir);
+        run(&dir, &["mv", "q.txt", "p.txt"]);
+        std::fs::write(dir.join("p.txt"), con(20, &[(3, "X3"), (9, "X9")])).unwrap();
+        (dir, g)
+    }
+
+    fn renombrado(d: &Diff) -> &File {
+        let f = archivo(d, "p.txt");
+        assert!(matches!(&f.status, Status::Renamed { from } if from == "q.txt"));
+        f
+    }
+
+    #[test]
+    fn renombrado_preparado_entero_lee_full_y_se_quita() {
+        let (dir, _g) = renombrado_con_cambios();
+        run(&dir, &["add", "-A"]);
+        let d = load(&dir).unwrap();
+        let f = renombrado(&d);
+        assert_eq!(f.stage(), Stage::Full);
+        assert!((0..f.hunks.len()).all(|h| f.hunk_stage(h) == Stage::Full));
+        apply_stage(&dir, f, &op("p.txt", &[])).unwrap();
+        assert!(salida(&dir, &["diff", "--cached", "--name-status"]).is_empty());
+        let d = load(&dir).unwrap();
+        assert_eq!(archivo(&d, "p.txt").stage(), Stage::None);
+    }
+
+    #[test]
+    fn renombrado_sin_preparar_se_prepara_y_se_quita() {
+        let (dir, _g) = renombrado_con_cambios();
+        // `git mv` ya dejó el renombrado en el índice y los cambios sin preparar.
+        let d = load(&dir).unwrap();
+        let f = renombrado(&d);
+        assert_eq!(f.stage(), Stage::Partial);
+        // Por bloque: lo prepara entero igual (los renombrados van enteros).
+        apply_stage(&dir, f, &op("p.txt", &[0])).unwrap();
+        let estado = salida(&dir, &["diff", "--cached", "--name-status"]);
+        assert!(
+            estado.starts_with("R") && estado.contains("q.txt\tp.txt"),
+            "{estado}"
+        );
+        assert!(salida(&dir, &["diff", "--name-only"]).is_empty());
+        let d = load(&dir).unwrap();
+        let f = renombrado(&d);
+        assert_eq!(f.stage(), Stage::Full);
+        apply_stage(&dir, f, &op("p.txt", &[0])).unwrap();
+        assert!(salida(&dir, &["diff", "--cached", "--name-status"]).is_empty());
+        let d = load(&dir).unwrap();
+        assert_eq!(archivo(&d, "p.txt").stage(), Stage::None);
+    }
+
+    #[test]
+    fn renombrado_con_la_vieja_sin_preparar_se_prepara() {
+        let (dir, _g) = renombrado_con_cambios();
+        // Ninguna línea preparada: la ruta vieja vuelve a estar borrada solo en el disco.
+        run(&dir, &["reset", "-q", "--", "q.txt"]);
+        let d = load(&dir).unwrap();
+        let f = renombrado(&d);
+        assert_eq!(f.stage(), Stage::None);
+        apply_stage(&dir, f, &op("p.txt", &[])).unwrap();
+        let estado = salida(&dir, &["diff", "--cached", "--name-status"]);
+        assert!(estado.contains("q.txt\tp.txt"), "{estado}");
+        assert!(salida(&dir, &["diff", "--name-only"]).is_empty());
     }
 
     #[test]
