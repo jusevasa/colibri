@@ -4,6 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Por encima de este número de líneas cambiadas, un archivo se marca como grande.
 pub const BIG_LINES: usize = 3_000;
@@ -381,6 +384,91 @@ pub fn load(dir: &Path) -> Option<Diff> {
     Some(Diff { root, files })
 }
 
+/// Entre dos consultas seguidas: en repos grandes `git diff` no es gratis.
+pub const MIN_GAP: Duration = Duration::from_secs(3);
+
+/// Lo que se sabe del diff de una carpeta.
+pub enum Loaded {
+    /// Aún no hay resultado para esta carpeta.
+    Pending,
+    /// La carpeta no está en un repo.
+    NotRepo,
+    Ready(Arc<Diff>),
+}
+
+type Stored = (PathBuf, u64, Option<Arc<Diff>>);
+
+/// Recalcula el diff en un hilo aparte, solo cuando la pestaña tuvo actividad, y guarda el
+/// último resultado. Un hilo por consulta, que termina; sin hilos ni repintados en reposo.
+pub struct Watch {
+    /// Carpeta consultada, versión (0 = nada aún; sube con cada resultado guardado) y
+    /// resultado (None = no es un repo).
+    result: Arc<Mutex<Stored>>,
+    running: Arc<AtomicBool>,
+    /// Carpeta y actividad de la última consulta lanzada.
+    asked: Option<(PathBuf, u64)>,
+    asked_at: Instant,
+}
+
+impl Watch {
+    pub fn new() -> Self {
+        Self {
+            result: Arc::new(Mutex::new((PathBuf::new(), 0, None))),
+            running: Arc::new(AtomicBool::new(false)),
+            asked: None,
+            asked_at: Instant::now() - MIN_GAP,
+        }
+    }
+
+    /// El diff de `cwd` y su versión, que sube cada vez que llega un resultado nuevo.
+    /// `activity`: la de la pestaña sin congelar. `urgent`: abrir, cambiar de pestaña o que el
+    /// agente acabe de terminar; salta `MIN_GAP`, pero nunca lanza un segundo hilo.
+    pub fn get(
+        &mut self,
+        ctx: &egui::Context,
+        cwd: &Path,
+        activity: u64,
+        urgent: bool,
+    ) -> (Loaded, u64) {
+        let new_dir = self.asked.as_ref().is_none_or(|(dir, _)| dir != cwd);
+        let stale = new_dir || self.asked.as_ref().is_some_and(|(_, a)| *a != activity);
+        if stale && !self.running.load(Ordering::Relaxed) {
+            let wait = MIN_GAP.saturating_sub(self.asked_at.elapsed());
+            if urgent || new_dir || wait.is_zero() {
+                self.asked = Some((cwd.to_path_buf(), activity));
+                self.asked_at = Instant::now();
+                self.running.store(true, Ordering::Relaxed);
+                let (result, running, dir) =
+                    (self.result.clone(), self.running.clone(), cwd.to_path_buf());
+                std::thread::spawn(move || {
+                    let diff = load(&dir).map(Arc::new);
+                    {
+                        let mut r = result.lock().unwrap();
+                        let version = r.1 + 1;
+                        *r = (dir, version, diff);
+                    }
+                    running.store(false, Ordering::Relaxed);
+                    crate::shell::wake_all();
+                });
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+        // Si había un hilo en curso, su `wake_all` al acabar trae de vuelta aquí y se lanza
+        // la consulta que quedó pendiente.
+        let r = self.result.lock().unwrap();
+        let loaded = if r.0 != cwd || r.1 == 0 {
+            Loaded::Pending
+        } else {
+            match &r.2 {
+                Some(d) => Loaded::Ready(d.clone()),
+                None => Loaded::NotRepo,
+            }
+        };
+        (loaded, r.1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,5 +697,96 @@ index 1111111..2222222 100644
         let dir = std::env::temp_dir().join(format!("colibri-no-repo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(load(&dir).is_none());
+    }
+
+    /// Borra la carpeta temporal aunque la prueba falle.
+    struct Limpiar(PathBuf);
+    impl Drop for Limpiar {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn esperar(w: &mut Watch, ctx: &egui::Context, dir: &Path, act: u64) -> (Loaded, u64) {
+        for _ in 0..500 {
+            let r = w.get(ctx, dir, act, false);
+            if !matches!(r.0, Loaded::Pending) {
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("el diff no llegó en 5 s");
+    }
+
+    #[test]
+    fn carga_y_no_repite_sin_actividad() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "uno\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut w = Watch::new();
+        assert!(matches!(w.get(&ctx, &dir, 1, true).0, Loaded::Pending));
+        let (l, v) = esperar(&mut w, &ctx, &dir, 1);
+        assert!(matches!(l, Loaded::Ready(ref d) if d.files.len() == 1));
+        let (l, v2) = w.get(&ctx, &dir, 1, false);
+        assert!(matches!(l, Loaded::Ready(_)));
+        assert_eq!(v, v2);
+        assert!(!w.running.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn fuera_de_un_repo_no_reintenta() {
+        let dir = std::env::temp_dir().join(format!("colibri-diff-norepo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _g = Limpiar(dir.clone());
+        let dir = dir.canonicalize().unwrap();
+        let ctx = egui::Context::default();
+        let mut w = Watch::new();
+        w.get(&ctx, &dir, 1, true);
+        let (l, v) = esperar(&mut w, &ctx, &dir, 1);
+        assert!(matches!(l, Loaded::NotRepo));
+        let (l, v2) = w.get(&ctx, &dir, 1, false);
+        assert!(matches!(l, Loaded::NotRepo));
+        assert_eq!(v, v2);
+        assert!(!w.running.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn actividad_nueva_espera_el_hueco() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "uno\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut w = Watch::new();
+        w.get(&ctx, &dir, 1, true);
+        let (_, v) = esperar(&mut w, &ctx, &dir, 1);
+        // Actividad nueva antes de MIN_GAP: no se lanza, se sigue viendo lo anterior.
+        let (l, v2) = w.get(&ctx, &dir, 2, false);
+        assert!(matches!(l, Loaded::Ready(_)));
+        assert_eq!(v, v2);
+        assert!(!w.running.load(Ordering::Relaxed));
+        // Urgente: sí se lanza, y la versión sube al llegar.
+        w.get(&ctx, &dir, 2, true);
+        for _ in 0..500 {
+            if w.get(&ctx, &dir, 2, false).1 > v {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("la versión no subió");
+    }
+
+    #[test]
+    fn otra_carpeta_no_muestra_el_resultado_ajeno() {
+        let a = repo();
+        let _ga = Limpiar(a.clone());
+        let b = repo();
+        let _gb = Limpiar(b.clone());
+        std::fs::write(a.join("a.txt"), "uno\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut w = Watch::new();
+        w.get(&ctx, &a, 1, true);
+        esperar(&mut w, &ctx, &a, 1);
+        assert!(matches!(w.get(&ctx, &b, 1, false).0, Loaded::Pending));
     }
 }
