@@ -7,6 +7,7 @@ use crate::diff::{self, Diff, File, Hunk, Kind, Loaded, Stage, Status};
 use crate::i18n;
 use egui::{Align2, Color32, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +67,12 @@ pub struct State {
     /// Anclas de la línea elegida y de la vista que guardó `park` (la pestaña pasó al fondo):
     /// el primer `replace` sin diff viejo las usa para recolocar la vista.
     parked: Option<Anchors>,
+    /// Lo escrito en el campo de comentario (`c`); `None` = cerrado. El campo no es una
+    /// fila de `rows`: `rows_ui` lo intercala al dibujar bajo la última elegida, así los
+    /// índices de las filas (la selección, las anclas) no cambian mientras se escribe.
+    pub comment: Option<String>,
+    /// El campo se acaba de abrir: la próxima pasada le da el foco de egui.
+    comment_focus: bool,
 }
 
 /// Anclas (ruta, línea nueva) de la fila elegida y de la que fija la vista.
@@ -127,6 +134,82 @@ fn row_file(row: Row) -> usize {
     match row {
         Row::File(i) | Row::Big(i) | Row::Binary(i) | Row::Unread(i) => i,
         Row::Gap { file, .. } | Row::Shown { file, .. } | Row::Line { file, .. } => file,
+    }
+}
+
+/// Recorta `text` a `max` caracteres con «…» al final si los pasa.
+fn trimmed(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}\u{2026}", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+/// El texto que se pega. `cwd`: carpeta de la pestaña.
+///
+/// `ruta:N comentario` (`ruta:N-M` si la selección abarca varias líneas), con la ruta relativa
+/// a `cwd` si el archivo cuelga de ella y absoluta si no. Una línea quitada sola lleva su
+/// texto, porque su número es el de la línea nueva donde estaba: `ruta:N (línea quitada:
+/// «texto») comentario`. Una cabecera o una fila sin líneas, solo la ruta. Vacío: `None`.
+pub fn comment_text(
+    diff: &Diff,
+    rows: &[Row],
+    sel: (usize, usize),
+    cwd: &Path,
+    comment: &str,
+) -> Option<String> {
+    let comment = comment.trim();
+    if comment.is_empty() {
+        return None;
+    }
+    let picked = rows.get(sel.0..=sel.1)?;
+    let f = diff.files.get(row_file(*picked.first()?))?;
+    let full = diff.root.join(&f.path);
+    let path = full
+        .strip_prefix(cwd)
+        .unwrap_or(&full)
+        .display()
+        .to_string();
+    // Una cabecera da 0 (sin número): con ella en la selección no se cuenta.
+    let nums: Vec<u32> = picked
+        .iter()
+        .filter(|r| !matches!(r, Row::File(_)))
+        .filter_map(|&r| row_new(diff, r))
+        .collect();
+    let place = match (nums.iter().min(), nums.iter().max()) {
+        (Some(a), Some(b)) if a == b => format!("{path}:{a}"),
+        (Some(a), Some(b)) => format!("{path}:{a}-{b}"),
+        _ => path,
+    };
+    let removed = match picked {
+        [Row::Line { file, hunk, line }] => {
+            let l = &diff.files[*file].hunks[*hunk].lines[*line];
+            (l.kind == Kind::Removed).then(|| trimmed(l.text.trim(), 80))
+        }
+        _ => None,
+    };
+    let t = &i18n::t().chrome;
+    Some(match removed {
+        Some(text) => format!(
+            "{place} ({}: \u{ab}{text}\u{bb}) {comment}",
+            t.diff_removed_line
+        ),
+        None => format!("{place} {comment}"),
+    })
+}
+
+/// El pie con las teclas, `text` (pistas separadas por tres espacios), en el ancho que
+/// admite `fits`: si no cabe, quita pistas enteras del medio, nunca la última («esc …»).
+/// Si ni la última cabe sola, la devuelve igual (la recorta quien dibuja).
+fn fit_hints(text: &str, fits: impl Fn(&str) -> bool) -> String {
+    let mut segs: Vec<&str> = text.split("   ").collect();
+    loop {
+        let joined = segs.join("   ");
+        if segs.len() <= 1 || fits(&joined) {
+            return joined;
+        }
+        let droppable = segs.len() - 1;
+        segs.remove(droppable / 2);
     }
 }
 
@@ -247,6 +330,7 @@ impl State {
     /// Suelta filas y texto leído de los tramos (lo pesado), sin tocar las anclas guardadas.
     pub fn shed(&mut self) {
         self.mark = None;
+        self.comment = None;
         self.rows = Vec::new();
         self.texts = HashMap::new();
         self.valid = false;
@@ -422,6 +506,13 @@ impl State {
         self.sel = (self.sel as isize + delta).clamp(lo as isize, hi as isize) as usize;
     }
 
+    /// `c`: abre el campo de comentario bajo la selección (la ventana ya miró que hay agente).
+    pub fn open_comment(&mut self) {
+        self.comment = Some(String::new());
+        self.comment_focus = true;
+        self.follow = true;
+    }
+
     /// Filas elegidas, de menor a mayor (una sola: las dos iguales).
     pub fn selection(&self) -> (usize, usize) {
         let m = self.mark.unwrap_or(self.sel);
@@ -536,6 +627,17 @@ pub enum Action {
     ToggleFull,
     /// `s`: preparar o quitar del índice (lo corre la ventana en un hilo).
     Stage(diff::StageOp),
+    /// `c`: la ventana abre el campo de comentario (`State::open_comment`) si la pestaña
+    /// tiene agente, o avisa en el pie si no.
+    OpenComment,
+    /// Enter en el campo de comentario: lo escrito, que la ventana pega en la pestaña
+    /// (`comment_text` con la selección, que sigue en `State`).
+    Comment(String),
+}
+
+/// El campo de texto del comentario.
+pub fn comment_id() -> egui::Id {
+    egui::Id::unique("diff-panel-comment")
 }
 
 /// El foco de egui que toma el panel mientras tiene el teclado.
@@ -565,8 +667,8 @@ fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) -> Action {
     let none = Modifiers::NONE;
     let cmd = Modifiers::COMMAND;
     let shift = Modifiers::SHIFT;
-    let (file_up, file_down, ext_up, ext_down, up, down, next, prev, enter, esc, stage) = ui
-        .input_mut(|i| {
+    let (file_up, file_down, ext_up, ext_down, up, down, next, prev, enter, esc, stage, comment) =
+        ui.input_mut(|i| {
             // Primero con ⌘ y con ⇧: el patrón sin modificadores no mira ⇧ y se las llevaría.
             let file_up = i.consume_key(cmd, Key::ArrowUp);
             let file_down = i.consume_key(cmd, Key::ArrowDown);
@@ -584,6 +686,7 @@ fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) -> Action {
                 i.consume_key(none, Key::Enter),
                 i.consume_key(none, Key::Escape),
                 i.consume_key(none, Key::S),
+                i.consume_key(none, Key::C),
             )
         });
     if esc {
@@ -619,6 +722,9 @@ fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) -> Action {
     if state.sel != before || enter {
         state.follow = true;
         state.wheel = false;
+    }
+    if comment && !state.rows(d).is_empty() {
+        return Action::OpenComment;
     }
     match state.stage_op(d).filter(|_| stage) {
         Some(op) => Action::Stage(op),
@@ -662,7 +768,9 @@ pub fn show(
     // El teclado es del panel si tiene el foco y nadie más lo tiene (`free`: ni un campo de
     // texto, como el buscador de agentes, ni un cuadro, como la paleta). Si no, sus teclas
     // también llegarían aquí: Enter elegiría el agente y además plegaría una fila.
-    let active = state.focus && free;
+    // Con el campo de comentario abierto, el teclado es suyo (su Esc lo cierra, no devuelve el
+    // teclado a la terminal): en el cuadro del Esc, egui ya le quitó el foco y `free` es cierto.
+    let active = state.focus && free && state.comment.is_none();
     // Con el teclado, el panel se queda el foco de egui con el filtro de la terminal
     // (`view::show`): sin él, Tab movería el foco a un botón y el panel dejaría de recibir
     // teclas (`free` exige que nadie lo tenga, salvo él).
@@ -709,13 +817,22 @@ pub fn show(
         Some(n) => (n, pal.fg),
         None => (t.diff_keys, pal.muted),
     };
-    let keys_g = clipped(
-        ui,
-        foot_text.to_string(),
-        &FontId::proportional(11.0),
-        foot_color,
-        foot.width() - 28.0,
-    );
+    let foot_font = FontId::proportional(11.0);
+    let foot_w = foot.width() - 28.0;
+    // Las pistas que no caben salen enteras, del medio; la de Esc se queda siempre.
+    let foot_text = if notice.is_some() {
+        foot_text.to_string()
+    } else {
+        fit_hints(foot_text, |s| {
+            ui.ctx().fonts_mut(|f| {
+                f.layout_no_wrap(s.to_string(), foot_font.clone(), foot_color)
+                    .size()
+                    .x
+                    <= foot_w
+            })
+        })
+    };
+    let keys_g = clipped(ui, foot_text, &foot_font, foot_color, foot_w);
     ui.painter().galley(
         Pos2::new(foot.left() + 14.0, foot.center().y - keys_g.size().y / 2.0),
         keys_g,
@@ -741,8 +858,10 @@ pub fn show(
     let Some(d) = diff else {
         return action;
     };
-    rows_ui(ui, pal, state, d, font, body, active);
-    action
+    match rows_ui(ui, pal, state, d, font, body, active) {
+        Some(a) => a,
+        None => action,
+    }
 }
 
 /// Cabecera: rama, carpeta, totales y los botones de ampliar y cerrar.
@@ -829,7 +948,8 @@ fn header(
     action
 }
 
-/// La lista de filas, con solo las visibles dibujadas.
+/// La lista de filas, con solo las visibles dibujadas, y el campo de comentario (si está
+/// abierto) intercalado bajo la selección. Devuelve lo que pida ese campo.
 fn rows_ui(
     ui: &mut egui::Ui,
     pal: &Palette,
@@ -838,7 +958,7 @@ fn rows_ui(
     font: &FontId,
     body: Rect,
     active: bool,
-) {
+) -> Option<Action> {
     let t = &i18n::t().chrome;
     let (row_h, cw) = ui
         .ctx()
@@ -851,7 +971,10 @@ fn rows_ui(
     }
     state.row_h = row_h;
     let bold = FontId::new(font.size, FontFamily::Name("term-bold".into()));
-    let total = state.rows(d).len();
+    let (sel_lo, sel_hi) = state.selection();
+    // Fila de la lista donde va el campo de comentario: tras la última elegida.
+    let field_at = state.comment.is_some().then_some(sel_hi + 1);
+    let total = state.rows(d).len() + usize::from(field_at.is_some());
     let mut area = egui::ScrollArea::vertical()
         .id_salt("diff-rows")
         .auto_shrink([false, false]);
@@ -859,8 +982,8 @@ fn rows_ui(
     let mut offset = state.pending_offset.take();
     let anchored = offset.is_some();
     if std::mem::take(&mut state.follow) {
-        // Lo justo para que la fila elegida quede dentro.
-        let top = state.sel as f32 * row_h;
+        // Lo justo para que la fila elegida (o el campo de comentario) quede dentro.
+        let top = field_at.unwrap_or(state.sel) as f32 * row_h;
         let view = body.height();
         let mut o = offset.unwrap_or(state.offset);
         if top < o {
@@ -884,7 +1007,13 @@ fn rows_ui(
         crate::shell::animating(ui.ctx());
     }
     let mut clicked = None;
-    let (sel_lo, sel_hi) = state.selection();
+    // El campo se dibuja con lo escrito fuera de `state` (la lista lo toma prestado).
+    let mut comment = state.comment.take();
+    let mut grab = std::mem::take(&mut state.comment_focus);
+    let mut result = None;
+    // La selección se ve también mientras se escribe el comentario (el panel no tiene el
+    // teclado: lo tiene el campo).
+    let lit = active || comment.is_some();
     let out = ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // El desplazamiento anclado cae fuera de los límites del cuadro anterior (las filas
@@ -894,21 +1023,48 @@ fn rows_ui(
             ui.spacing_mut().scroll.kinetic.rubber_band = false;
         }
         area.show_rows(ui, row_h, total, |ui, range| {
-            let first = range.start;
-            let visible: Vec<Row> = state.rows(d)[range].to_vec();
-            for (j, row) in visible.into_iter().enumerate() {
-                let k = first + j;
+            for i in range {
+                // Índice en `state.rows` (el campo desplaza una fila las de debajo).
+                let k = match field_at {
+                    Some(at) if i == at => {
+                        let rect = ui
+                            .allocate_exact_size(
+                                Vec2::new(ui.available_width(), row_h),
+                                Sense::hover(),
+                            )
+                            .0;
+                        if let Some(text) = comment.as_mut() {
+                            result = comment_field(ui, pal, rect, text, font, cw, &mut grab);
+                        }
+                        continue;
+                    }
+                    Some(at) if i > at => i - 1,
+                    _ => i,
+                };
+                let Some(&row) = state.rows(d).get(k) else {
+                    continue;
+                };
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
                 if resp.clicked() {
                     clicked = Some(k);
                 }
-                let selected = active && (sel_lo..=sel_hi).contains(&k);
+                let selected = lit && (sel_lo..=sel_hi).contains(&k);
                 draw_row(ui, pal, state, d, row, rect, selected, font, &bold, cw, t);
             }
         })
     });
     state.offset = out.inner.state.clamped_offset().y;
+    // El campo perdió el foco sin que lo viera (se desplazó fuera de la vista y egui se lo
+    // quitó): se cierra, o el panel se quedaría sin teclado (no lo toma con el campo abierto).
+    if comment.is_some() && !grab && !ui.memory(|m| m.has_focus(comment_id())) {
+        result.get_or_insert(Action::None);
+        ui.ctx().request_repaint();
+    }
+    // Enviado o cancelado: se cierra. Si el campo no se llegó a dibujar (fuera de la vista),
+    // el foco se pide en la próxima pasada.
+    state.comment = comment.filter(|_| result.is_none());
+    state.comment_focus = grab && state.comment.is_some();
     if let Some(k) = clicked {
         state.pick(d, k);
         state.wheel = false;
@@ -919,6 +1075,56 @@ fn rows_ui(
         }
         ui.ctx().request_repaint();
     }
+    result
+}
+
+/// El campo de comentario en su fila. Enter con texto: `Action::Comment`; Esc, Enter sin texto
+/// o perder el foco (un clic fuera): `Action::None` (se cierra sin pegar nada).
+fn comment_field(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    rect: Rect,
+    text: &mut String,
+    font: &FontId,
+    cw: f32,
+    grab: &mut bool,
+) -> Option<Action> {
+    let t = &i18n::t().chrome;
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, pal.accent.gamma_multiply(0.10));
+    let bar = Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height()));
+    p.rect_filled(bar, 0.0, pal.accent);
+    // Alineado con el texto de las líneas (número, signo y dos espacios).
+    let x = rect.left() + 10.0 + 8.0 * cw;
+    let field = Rect::from_min_max(
+        Pos2::new(x, rect.top()),
+        rect.right_bottom() - Vec2::new(8.0, 0.0),
+    );
+    let id = comment_id();
+    let resp = ui.put(
+        field,
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .font(font.clone())
+            .text_color(pal.fg)
+            .hint_text(egui::RichText::new(t.diff_comment_hint).color(pal.muted))
+            .frame(egui::Frame::NONE)
+            .align(Align2::LEFT_CENTER)
+            .desired_width(field.width()),
+    );
+    if std::mem::take(grab) {
+        resp.request_focus();
+        ui.ctx().request_repaint();
+    }
+    if !resp.lost_focus() {
+        return None;
+    }
+    ui.ctx().request_repaint();
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    Some(match text.trim() {
+        s if enter && !s.is_empty() => Action::Comment(s.to_string()),
+        _ => Action::None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1105,7 +1311,7 @@ fn draw_row(
 mod tests {
     use super::*;
     use crate::diff::Line;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
     fn ln(kind: Kind, old: Option<u32>, new: Option<u32>, t: &str) -> Line {
@@ -1760,5 +1966,107 @@ mod tests {
         otro.files[0].index.staged_header = "diff --git a/a.rs b/a.rs\n".into();
         s.replace(Some(&d), &otro);
         assert_eq!(s.sel, 2);
+    }
+
+    /// Un archivo con un bloque: una línea quitada (vieja 120, «fn vieja()») y seis añadidas
+    /// (nuevas 120..=125).
+    fn para_comentar(path: &str, root: &str) -> Diff {
+        let mut lines = vec![ln(Kind::Removed, Some(120), None, "fn vieja()")];
+        lines.extend((120..=125).map(|n| ln(Kind::Added, None, Some(n), "nueva")));
+        let h = Hunk {
+            old_start: 120,
+            new_start: 120,
+            new_len: 6,
+            context: String::new(),
+            lines,
+        };
+        Diff {
+            root: PathBuf::from(root),
+            files: vec![file(path, vec![h])],
+        }
+    }
+
+    // Filas: 0 cabecera, 1 tramo (1..120), 2 quitada, 3..=8 añadidas 120..=125.
+
+    #[test]
+    fn comentario_de_una_linea() {
+        let d = para_comentar("a.rs", "/r");
+        let mut s = State::default();
+        let rows = s.rows(&d).to_vec();
+        let t = comment_text(&d, &rows, (3, 3), Path::new("/r"), "revisa esto");
+        assert_eq!(t.as_deref(), Some("a.rs:120 revisa esto"));
+    }
+
+    #[test]
+    fn comentario_de_un_rango() {
+        let d = para_comentar("a.rs", "/r");
+        let mut s = State::default();
+        let rows = s.rows(&d).to_vec();
+        let t = comment_text(&d, &rows, (3, 8), Path::new("/r"), "  y esto ");
+        assert_eq!(t.as_deref(), Some("a.rs:120-125 y esto"));
+    }
+
+    #[test]
+    fn comentario_de_linea_quitada() {
+        let d = para_comentar("a.rs", "/r");
+        let mut s = State::default();
+        let rows = s.rows(&d).to_vec();
+        let t = comment_text(&d, &rows, (2, 2), Path::new("/r"), "¿por qué?");
+        assert_eq!(
+            t.as_deref(),
+            Some("a.rs:120 (línea quitada: «fn vieja()») ¿por qué?")
+        );
+        // Un texto de 100 caracteres se recorta a 80 con «…».
+        let mut largo = d.clone();
+        largo.files[0].hunks[0].lines[0].text = "x".repeat(100);
+        let t = comment_text(&largo, &rows, (2, 2), Path::new("/r"), "ojo").unwrap();
+        assert_eq!(
+            t,
+            format!("a.rs:120 (línea quitada: «{}…») ojo", "x".repeat(80))
+        );
+    }
+
+    #[test]
+    fn ruta_relativa_a_la_pestana() {
+        let mut d = para_comentar("sub/x.rs", "/r");
+        // la línea 3 del archivo
+        d.files[0].hunks[0].lines[1].new = Some(3);
+        let mut s = State::default();
+        let rows = s.rows(&d).to_vec();
+        let t = comment_text(&d, &rows, (3, 3), Path::new("/r/sub"), "hola");
+        assert_eq!(t.as_deref(), Some("x.rs:3 hola"));
+        let t = comment_text(&d, &rows, (3, 3), Path::new("/r/otra"), "hola");
+        assert_eq!(t.as_deref(), Some("/r/sub/x.rs:3 hola"));
+        // En la raíz, relativa a ella.
+        let t = comment_text(&d, &rows, (3, 3), Path::new("/r"), "hola");
+        assert_eq!(t.as_deref(), Some("sub/x.rs:3 hola"));
+    }
+
+    #[test]
+    fn vacio_no_pega() {
+        let d = para_comentar("a.rs", "/r");
+        let mut s = State::default();
+        let rows = s.rows(&d).to_vec();
+        assert_eq!(comment_text(&d, &rows, (3, 3), Path::new("/r"), "  "), None);
+        assert_eq!(comment_text(&d, &rows, (3, 3), Path::new("/r"), ""), None);
+    }
+
+    #[test]
+    fn el_pie_quita_pistas_enteras_del_medio() {
+        let text = "aa uno   bb dos   cc tres   dd cuatro   esc volver";
+        let cabe = |n: usize| move |t: &str| t.chars().count() <= n;
+        // Cabe entero: tal cual.
+        assert_eq!(fit_hints(text, cabe(100)), text);
+        // Sobra poco: sale una del medio, nunca la de «esc» ni media palabra.
+        assert_eq!(
+            fit_hints(text, cabe(45)),
+            "aa uno   bb dos   dd cuatro   esc volver"
+        );
+        assert_eq!(fit_hints(text, cabe(31)), "aa uno   dd cuatro   esc volver");
+        assert_eq!(fit_hints(text, cabe(20)), "aa uno   esc volver");
+        // Solo queda la última.
+        assert_eq!(fit_hints(text, cabe(12)), "esc volver");
+        // Ni esa cabe: se queda (la recorta quien dibuja).
+        assert_eq!(fit_hints(text, cabe(3)), "esc volver");
     }
 }

@@ -2063,13 +2063,16 @@ impl Session {
         self.send(bytes);
     }
 
-    pub fn paste(&mut self, text: &str) {
-        let bracketed = self
-            .term
+    /// ¿El programa de delante pidió el pegado entre corchetes (`\x1b[?2004h`)?
+    pub fn bracketed(&self) -> bool {
+        self.term
             .lock()
             .mode()
-            .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
-        if bracketed {
+            .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.bracketed() {
             let clean = text.replace('\x1b', "");
             self.input(format!("\x1b[200~{clean}\x1b[201~").into_bytes());
         } else {

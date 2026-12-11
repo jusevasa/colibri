@@ -387,12 +387,14 @@ pub struct Win {
     /// …y la pestaña, su carpeta y su `busy` en la última pasada con el panel abierto
     /// (`None` = cerrado): al cambiar, se pide el diff aunque no haya actividad.
     diff_edge: Option<(u64, PathBuf, bool)>,
-    /// `s` en marcha: el hilo de `diff::apply_stage` deja aquí su resultado al acabar.
-    diff_op: Option<DiffOp>,
+    /// `s` en marcha (con la pestaña que lo pidió): el hilo de `diff::apply_stage` deja aquí
+    /// su resultado al acabar.
+    diff_op: Option<(u64, DiffOp)>,
     /// Pedir el diff en la próxima pasada aunque no haya actividad (acabó un `s`).
     diff_kick: bool,
-    /// Aviso del pie del panel y hasta cuándo se ve.
-    diff_note: Option<(String, Instant)>,
+    /// Aviso del pie del panel: de qué pestaña es (`Session::id`; solo se ve en su panel),
+    /// el texto y hasta cuándo se ve.
+    diff_note: Option<(u64, String, Instant)>,
     /// Vista previa (Quick Look) abierta desde el desplegable de carpetas.
     preview: Option<std::process::Child>,
     /// Si macOS puede mover la ventana ahora mismo (se apaga con el puntero sobre las pestañas).
@@ -1493,7 +1495,7 @@ impl App {
     }
 
     /// Paso `diff …` del guion.
-    fn script_diff(&mut self, what: &str) {
+    fn script_diff(&mut self, ctx: &egui::Context, what: &str) {
         let (kind, arg) = what.split_once(' ').unwrap_or((what, ""));
         let n: Option<usize> = arg.trim().parse().ok();
         match kind {
@@ -1515,6 +1517,23 @@ impl App {
                 match self.diff_state().and_then(|st| st.stage_op(&d)) {
                     Some(op) => self.diff_stage(op),
                     None => eprintln!("guion: diff stage? (nada que preparar en la selección)"),
+                }
+            }
+            // Como `c` (sin agente, el aviso); con texto, además lo escribe y lo envía como Enter.
+            "comment" => {
+                self.diff_follow();
+                if self.w.diff_shown.is_none() || !self.diff_open() {
+                    eprintln!("guion: diff comment? (sin diff a la vista)");
+                    return;
+                }
+                self.diff_open_comment(ctx);
+                let text = arg.trim();
+                if text.is_empty() {
+                    return;
+                }
+                let opened = self.diff_state().and_then(|st| st.comment.take());
+                if opened.is_some() {
+                    self.diff_comment(text);
                 }
             }
             "select" | "extend" => {
@@ -1578,14 +1597,14 @@ impl App {
         if self.w.diff_op.is_some() {
             return;
         }
-        let Some((_, _, d)) = self.w.diff_shown.clone() else {
+        let (Some((_, _, d)), Some(tab)) = (self.w.diff_shown.clone(), self.active_id()) else {
             return;
         };
         if !d.files.iter().any(|f| f.path == op.path) {
             return;
         }
         let slot: DiffOp = Default::default();
-        self.w.diff_op = Some(slot.clone());
+        self.w.diff_op = Some((tab, slot.clone()));
         std::thread::spawn(move || {
             let file = d.files.iter().find(|f| f.path == op.path);
             let r = file.map_or(Ok(()), |f| diff::apply_stage(&d.root, f, &op));
@@ -1594,9 +1613,55 @@ impl App {
         });
     }
 
-    /// Aviso en el pie del panel de cambios durante `secs` segundos.
-    fn diff_notice(&mut self, text: String, secs: u64) {
-        self.w.diff_note = Some((text, Instant::now() + Duration::from_secs(secs)));
+    /// Aviso en el pie del panel de cambios de la pestaña `tab` durante `secs` segundos.
+    fn diff_notice(&mut self, tab: u64, text: String, secs: u64) {
+        self.w.diff_note = Some((tab, text, Instant::now() + Duration::from_secs(secs)));
+    }
+
+    /// `c` del panel: abre el campo de comentario si la pestaña activa tiene un agente al
+    /// que pegárselo; si no, lo dice el pie 3 s.
+    fn diff_open_comment(&mut self, ctx: &egui::Context) {
+        let Some(s) = self.w.sessions.get(self.w.active) else {
+            return;
+        };
+        let (tab, agent) = (s.id, s.agent.is_some());
+        if !agent {
+            self.diff_notice(tab, i18n::t().chrome.diff_no_agent.to_string(), 3);
+        } else if let Some(st) = self.diff_state() {
+            st.open_comment();
+        }
+        ctx.request_repaint();
+    }
+
+    /// Enter en el campo de comentario: pega en la pestaña activa `ruta:N comentario` (ver
+    /// `diff_view::comment_text`). Con pegado entre corchetes acaba en `\n`, así varios
+    /// comentarios quedan en líneas aparte del prompt; sin él, en un espacio (un `\n` lo
+    /// enviaría).
+    fn diff_comment(&mut self, comment: &str) {
+        let Some((_, _, d)) = self.w.diff_shown.clone() else {
+            return;
+        };
+        let Some(cwd) = self.w.sessions.get(self.w.active).map(|s| s.cwd.clone()) else {
+            return;
+        };
+        let Some(st) = self.diff_state() else {
+            return;
+        };
+        let sel = st.selection();
+        let Some(text) = diff_view::comment_text(&d, st.rows(&d), sel, &cwd, comment) else {
+            return;
+        };
+        let Some(s) = self.w.sessions.get_mut(self.w.active) else {
+            return;
+        };
+        // El agente pudo irse mientras se escribía: no se pega en el shell.
+        if s.agent.is_none() {
+            let tab = s.id;
+            self.diff_notice(tab, i18n::t().chrome.diff_no_agent.to_string(), 3);
+            return;
+        }
+        let end = if s.bracketed() { "\n" } else { " " };
+        s.paste(&format!("{text}{end}"));
     }
 
     /// Pide el diff de la pestaña activa y lo deja listo para dibujar: lo que hay, y la rama.
@@ -2073,7 +2138,7 @@ impl App {
                 }
             }
             Some(debug::Step::Ports) => self.toggle_ports(),
-            Some(debug::Step::Diff(what)) => self.script_diff(&what),
+            Some(debug::Step::Diff(what)) => self.script_diff(ctx, &what),
             Some(debug::Step::Hover) => self.force_hover = !self.force_hover,
             Some(debug::Step::KillPort(port)) => {
                 let pid = self
@@ -3828,31 +3893,33 @@ impl shell::App for App {
         let diff_font = FontId::new(metrics.font.size - 1.0, metrics.font.family.clone());
         // Acabó un `s` (su hilo despertó la ventana): el índice cambió, así que se pide el diff
         // ya; si git falló, el pie lo dice 4 s.
-        if let Some(r) = self
+        if let Some((tab, r)) = self
             .w
             .diff_op
             .as_ref()
-            .and_then(|op| op.lock().unwrap().take())
+            .and_then(|(tab, op)| Some((*tab, op.lock().unwrap().take()?)))
         {
             self.w.diff_op = None;
             self.w.diff_kick = true;
             if let Err(e) = r {
                 let first = e.lines().next().unwrap_or_default();
-                self.diff_notice((i18n::t().chrome.diff_stage_failed)(first), 4);
+                self.diff_notice(tab, (i18n::t().chrome.diff_stage_failed)(first), 4);
             }
         }
-        // El aviso del pie, mientras dure: un solo cuadro pedido para cuando caduque.
+        // El aviso del pie, mientras dure y solo en el panel de su pestaña: un solo cuadro
+        // pedido para cuando caduque.
         let now = Instant::now();
+        let active_tab = self.active_id();
         let diff_note = match &self.w.diff_note {
-            Some((text, until)) if *until > now => {
+            Some((tab, text, until)) if *until > now => {
                 ctx.request_repaint_after(*until - now);
-                Some(text.clone())
+                (Some(*tab) == active_tab).then(|| text.clone())
             }
-            _ => None,
+            _ => {
+                self.w.diff_note = None;
+                None
+            }
         };
-        if diff_note.is_none() {
-            self.w.diff_note = None;
-        }
         let diff_loaded = if self.diff_open() {
             Some(self.diff_poll(&ctx))
         } else {
@@ -4039,6 +4106,8 @@ impl shell::App for App {
                 }
             }
             diff_view::Action::Stage(op) => self.diff_stage(op),
+            diff_view::Action::OpenComment => self.diff_open_comment(&ctx),
+            diff_view::Action::Comment(text) => self.diff_comment(&text),
             diff_view::Action::None => {}
         }
         if let Some((chip, rect)) = chip_clicked {

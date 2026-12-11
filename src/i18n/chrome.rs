@@ -83,6 +83,12 @@ pub struct T {
     pub diff_partial: &'static str,
     /// Aviso del pie cuando `s` falla: «No se pudo preparar: <primera línea del error>».
     pub diff_stage_failed: fn(&str) -> String,
+    /// Aviso del pie cuando `c` se pulsa en una pestaña sin agente.
+    pub diff_no_agent: &'static str,
+    /// Texto gris del campo de comentario mientras está vacío.
+    pub diff_comment_hint: &'static str,
+    /// En el comentario pegado de una línea quitada: «ruta:N (línea quitada: «texto») …».
+    pub diff_removed_line: &'static str,
     pub diff_full: &'static str,
     pub diff_close: &'static str,
 
@@ -290,6 +296,9 @@ pub const ES: T = T {
     diff_staged: "preparado",
     diff_partial: "parcial",
     diff_stage_failed: diff_stage_failed_es,
+    diff_no_agent: "Sin agente en esta pestaña",
+    diff_comment_hint: "Comentario para el agente · ↵ enviar · esc cancelar",
+    diff_removed_line: "línea quitada",
     diff_full: "Ampliar",
     diff_close: "Cerrar  ⌘⇧D",
 
@@ -355,6 +364,9 @@ pub const EN: T = T {
     diff_staged: "staged",
     diff_partial: "partial",
     diff_stage_failed: diff_stage_failed_en,
+    diff_no_agent: "No agent in this tab",
+    diff_comment_hint: "Comment for the agent · ↵ send · esc cancel",
+    diff_removed_line: "removed line",
     diff_full: "Expand",
     diff_close: "Close  ⌘⇧D",
 
