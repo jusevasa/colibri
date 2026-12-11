@@ -695,11 +695,8 @@ pub fn load(dir: &Path) -> Option<Diff> {
             f.index.staged_header = header;
             f.index.staged = hunks;
         }
-        if let Status::Renamed { from } = &f.status
-            && let Some((_, header, _)) = staged.files.get(from)
-            && header.contains("\ndeleted file mode ")
-        {
-            f.index.from_staged_header = header.clone();
+        if let Status::Renamed { from } = &f.status {
+            f.index.from_staged_header = from_deleted_header(&staged, from).to_string();
         }
     }
     // Un `stat` por archivo con cambios, aquí en el hilo: así la interfaz sabe sin leer nada
@@ -801,6 +798,39 @@ fn side(bytes: Option<Vec<u8>>) -> Option<String> {
     (text.lines().count() <= BIG_LINES).then_some(text)
 }
 
+/// Un archivo del disco, sin seguir enlaces (el lado nuevo para resaltar, el texto de un tramo
+/// sin cambios). None si no
+/// es un archivo normal (un enlace: el diff muestra su destino, no un código; un FIFO o un
+/// dispositivo: leerlo colgaría el hilo del diff o no acabaría nunca): no se resalta.
+/// `Some(None)` si no se pudo leer. Se leen como mucho `max + 1` bytes: lo justo para ver
+/// que se pasa.
+pub(crate) fn read_regular(path: &Path, max: usize) -> Option<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
+    // `O_NOFOLLOW` y `O_NONBLOCK` por si entre el `lstat` y el `open` la ruta pasa a ser un
+    // enlace o un FIFO; luego se vuelve a mirar el tipo del abierto.
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return Some(None);
+    };
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    Some(
+        file.take(max as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()
+            .map(|_| bytes),
+    )
+}
+
 /// Un archivo por resaltar: su índice, su lengua, sus dos textos y su clave.
 struct Job {
     file: usize,
@@ -841,7 +871,10 @@ pub fn highlight(diff: &mut Diff, prev: Option<&Diff>) {
         let new = if f.status == Status::Deleted {
             Some(String::new())
         } else {
-            side(std::fs::read(diff.root.join(&f.path)).ok())
+            match read_regular(&diff.root.join(&f.path), MAX_HIGHLIGHT) {
+                Some(bytes) => side(bytes),
+                None => None,
+            }
         };
         let Some(new) = new else {
             continue;
@@ -966,6 +999,18 @@ fn raw_diff(root: &Path, extra: &[&str], paths: &[&str]) -> RawDiff {
     }
 }
 
+/// La cabecera de la ruta vieja de un renombrado en el diff preparado, solo si el índice la
+/// borró (`deleted file mode`); si no, "". `load` la guarda y `fresh` la compara: las dos con
+/// este mismo filtro, o una vieja solo editada en el índice daría siempre `Stale`.
+fn from_deleted_header<'a>(staged: &'a RawDiff, from: &str) -> &'a str {
+    staged
+        .files
+        .get(from)
+        .map(|f| f.1.as_str())
+        .filter(|h| h.contains("\ndeleted file mode "))
+        .unwrap_or("")
+}
+
 /// Qué hacer con `s`. `hunks` vacío = el archivo entero.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageOp {
@@ -994,6 +1039,9 @@ fn git_write(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<(), Stri
         .args(["-c", "core.quotePath=false"])
         .arg("-C")
         .arg(root)
+        // Rutas literales, como en `raw_diff`: sin esto `app/[slug]/page.tsx` es un patrón que
+        // también casa con `app/s/page.tsx`, y `add`/`rm`/`reset` tocarían esa otra.
+        .arg("--literal-pathspecs")
         .args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -1125,9 +1173,7 @@ fn fresh(root: &Path, file: &File, paths: &[&str], has_head: bool) -> Result<(),
     };
     let ix = &file.index;
     let from_same = match &file.status {
-        Status::Renamed { from } => {
-            staged.files.get(from).map_or("", |f| f.1.as_str()) == ix.from_staged_header
-        }
+        Status::Renamed { from } => from_deleted_header(&staged, from) == ix.from_staged_header,
         _ => true,
     };
     if from_same
@@ -1974,6 +2020,77 @@ index 1111111..2222222 100644
         let f = renombrado(&d);
         assert_ne!(f.stage(), Stage::Full);
         assert!(f.index.from_staged_header.is_empty());
+        // `fresh` aplica el mismo filtro que `load`: el diff no está viejo y se prepara.
+        assert_eq!(apply_stage(&dir, f, &op("p.txt", &[])), Ok(()));
+        let estado = salida(&dir, &["diff", "--cached", "--name-status"]);
+        assert!(estado.contains("q.txt\tp.txt"), "{estado}");
+        assert!(salida(&dir, &["diff", "--name-only"]).is_empty());
+        let d = load(&dir).unwrap();
+        assert_eq!(renombrado(&d).stage(), Stage::Full);
+    }
+
+    /// Un repo con `app/[slug]/page.tsx` y `app/s/page.tsx`: sin rutas literales, el primero
+    /// es un patrón que casa con el segundo.
+    fn repo_con_corchetes() -> (PathBuf, Limpiar) {
+        let dir = repo();
+        let g = Limpiar(dir.clone());
+        for d in ["app/[slug]", "app/s"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("page.tsx"), lineas(20)).unwrap();
+        }
+        commit_all(&dir);
+        (dir, g)
+    }
+
+    #[test]
+    fn renombrado_con_corchetes_no_toca_la_hermana() {
+        let (dir, _g) = repo_con_corchetes();
+        run(&dir, &["mv", "app/[slug]/page.tsx", "app/[slug]/p2.tsx"]);
+        std::fs::write(dir.join("app/[slug]/p2.tsx"), con(20, &[(3, "X3")])).unwrap();
+        // La vieja, sin preparar: `s` la quita con `rm --cached` (aquí, literal a mano).
+        run(
+            &dir,
+            &["reset", "-q", "--", ":(literal)app/[slug]/page.tsx"],
+        );
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "app/[slug]/p2.tsx");
+        assert!(matches!(f.status, Status::Renamed { .. }), "{:?}", f.status);
+        assert_ne!(f.stage(), Stage::Full);
+        apply_stage(&dir, f, &op("app/[slug]/p2.tsx", &[])).unwrap();
+        let estado = salida(&dir, &["diff", "--cached", "--name-status"]);
+        assert!(!estado.contains("app/s/"), "{estado}");
+        assert!(estado.contains("app/[slug]/page.tsx"), "{estado}");
+        // Quitarlo del índice tampoco toca la hermana.
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "app/[slug]/p2.tsx");
+        assert_eq!(f.stage(), Stage::Full);
+        apply_stage(&dir, f, &op("app/[slug]/p2.tsx", &[])).unwrap();
+        assert!(salida(&dir, &["diff", "--cached", "--name-status"]).is_empty());
+        assert!(!salida(&dir, &["status", "--porcelain"]).contains("app/s/"));
+    }
+
+    #[test]
+    fn add_y_reset_con_corchetes_no_tocan_la_hermana() {
+        let (dir, _g) = repo_con_corchetes();
+        std::fs::write(dir.join("app/[slug]/page.tsx"), con(20, &[(3, "X3")])).unwrap();
+        std::fs::write(dir.join("app/s/page.tsx"), con(20, &[(5, "X5")])).unwrap();
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "app/[slug]/page.tsx");
+        apply_stage(&dir, f, &op("app/[slug]/page.tsx", &[])).unwrap();
+        assert_eq!(
+            salida(&dir, &["diff", "--cached", "--name-only"]).trim(),
+            "app/[slug]/page.tsx"
+        );
+        // Con las dos en el índice, quitar la de corchetes deja la hermana.
+        run(&dir, &["add", "app/s/page.tsx"]);
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "app/[slug]/page.tsx");
+        assert_eq!(f.stage(), Stage::Full);
+        apply_stage(&dir, f, &op("app/[slug]/page.tsx", &[])).unwrap();
+        assert_eq!(
+            salida(&dir, &["diff", "--cached", "--name-only"]).trim(),
+            "app/s/page.tsx"
+        );
     }
 
     #[test]
@@ -2612,6 +2729,68 @@ index 1111111..2222222 100644
             c.contains(&("fn".into(), highlight::Class::Keyword)),
             "{c:?}"
         );
+    }
+
+    #[test]
+    fn enlace_seguido_no_se_resalta() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("u.rs"), "fn u() {}\n").unwrap();
+        std::fs::write(dir.join("v.rs"), "fn v() {}\n").unwrap();
+        std::os::unix::fs::symlink("u.rs", dir.join("l.rs")).unwrap();
+        commit_all(&dir);
+        std::fs::remove_file(dir.join("l.rs")).unwrap();
+        std::os::unix::fs::symlink("v.rs", dir.join("l.rs")).unwrap();
+        let mut d = load(&dir).unwrap();
+        highlight(&mut d, None);
+        // El diff muestra el destino del enlace, no el código de `v.rs`.
+        let f = archivo(&d, "l.rs");
+        assert!(f.hl.as_ref().is_none_or(|h| h.new.is_empty()), "{:?}", f.hl);
+    }
+
+    /// `load` + `highlight` en otro hilo: Some si acaban antes de 5 s.
+    fn carga_sin_colgar(dir: &Path) -> Option<Diff> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let mut d = load(&dir).unwrap();
+            highlight(&mut d, None);
+            let _ = tx.send(d);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    fn mkfifo(path: &Path) {
+        let ok = Command::new("mkfifo").arg(path).status().unwrap().success();
+        assert!(ok);
+    }
+
+    #[test]
+    fn fifo_no_cuelga_el_resaltado() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("u.rs"), "fn u() {}\n").unwrap();
+        std::os::unix::fs::symlink("u.rs", dir.join("l.rs")).unwrap();
+        commit_all(&dir);
+        // Un enlace seguido que pasa a apuntar a un FIFO (sin seguir: git no lista los FIFO).
+        // Nadie escribe en él: leerlo a través del enlace colgaría el hilo. (Un archivo
+        // seguido cambiado por un FIFO no llega aquí: el propio `git diff` falla.)
+        mkfifo(&dir.join("tubo.rs"));
+        std::fs::remove_file(dir.join("l.rs")).unwrap();
+        std::os::unix::fs::symlink("tubo.rs", dir.join("l.rs")).unwrap();
+        let d = carga_sin_colgar(&dir).expect("load + highlight se colgaron con un FIFO");
+        assert!(archivo(&d, "l.rs").hl.is_none());
+    }
+
+    #[test]
+    fn lectura_con_tope() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.rs"), vec![b'x'; 100]).unwrap();
+        let leido = read_regular(&dir.join("a.rs"), 10).flatten().unwrap();
+        assert_eq!(leido.len(), 11);
+        assert!(read_regular(&dir, 10).is_none());
+        assert_eq!(read_regular(&dir.join("no.rs"), 10), None);
     }
 
     #[test]

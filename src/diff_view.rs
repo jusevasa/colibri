@@ -630,18 +630,15 @@ impl State {
     pub fn gap_text(&mut self, diff: &Diff, file: usize, new: u32) -> String {
         let path = &diff.files[file].path;
         let lines = self.texts.entry(path.clone()).or_insert_with(|| {
-            let full = diff.root.join(path);
-            if std::fs::metadata(&full).map_or(true, |m| m.len() > crate::diff::MAX_FILE) {
-                return Vec::new();
+            // Sin seguir enlaces ni abrir un FIFO o un dispositivo: colgarían la interfaz.
+            let max = crate::diff::MAX_FILE as usize;
+            match crate::diff::read_regular(&diff.root.join(path), max).flatten() {
+                Some(b) if b.len() <= max => String::from_utf8_lossy(&b)
+                    .lines()
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
             }
-            std::fs::read(full)
-                .map(|b| {
-                    String::from_utf8_lossy(&b)
-                        .lines()
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
         });
         (new as usize)
             .checked_sub(1)
