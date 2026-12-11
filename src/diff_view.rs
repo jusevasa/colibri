@@ -969,6 +969,7 @@ mod tests {
             added: 0,
             removed: 0,
             hunks,
+            index: Default::default(),
         }
     }
 

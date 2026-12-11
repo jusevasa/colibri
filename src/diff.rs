@@ -76,6 +76,151 @@ pub struct File {
     pub added: usize,
     pub removed: usize,
     pub hunks: Vec<Hunk>,
+    /// Lo que hay en el índice (vacío en los sin seguir).
+    pub index: Index,
+}
+
+/// Un bloque de un diff -U0, crudo: su cabecera `@@` y sus líneas, tal como las dio git.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawHunk {
+    pub old_start: u32,
+    pub old_len: u32,
+    pub new_start: u32,
+    pub new_len: u32,
+    /// Cabecera `@@` y líneas, con sus finales de línea (`\r` incluido) y las marcas
+    /// «\ No newline at end of file»: se devuelve a `git apply` tal cual.
+    pub text: String,
+}
+
+/// Lo del índice de un archivo seguido.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Index {
+    /// Cabecera (de `diff --git` al primer `@@`) y bloques del diff índice → árbol de trabajo.
+    /// Cabecera vacía: el archivo no sale en ese diff.
+    pub unstaged_header: String,
+    pub unstaged: Vec<RawHunk>,
+    /// Lo mismo del diff `HEAD` → índice (o árbol vacío → índice, sin commits).
+    pub staged_header: String,
+    pub staged: Vec<RawHunk>,
+}
+
+/// Cuánto de un bloque o de un archivo está preparado.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "lo usa la vista en la tarea siguiente")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    None,
+    Partial,
+    Full,
+}
+
+impl Stage {
+    /// De una serie de «preparada sí/no»: ninguna, unas sí y otras no, o todas.
+    fn of(marks: impl Iterator<Item = bool>) -> Stage {
+        let (mut yes, mut no) = (false, false);
+        for m in marks {
+            if m {
+                yes = true;
+            } else {
+                no = true;
+            }
+        }
+        match (yes, no) {
+            (true, false) => Stage::Full,
+            (true, true) => Stage::Partial,
+            _ => Stage::None,
+        }
+    }
+}
+
+/// ¿El rango `[start, start+len)` de un lado de un bloque toca el de otro? Un lado con
+/// `len` 0 es un punto entre la línea `start` y la siguiente: cuenta si cae dentro del otro
+/// rango, extremos incluidos.
+fn overlaps(a_start: u32, a_len: u32, b_start: u32, b_len: u32) -> bool {
+    let span = |s: u32, l: u32| {
+        if l == 0 { (s, s + 1) } else { (s, s + l - 1) }
+    };
+    let (a0, a1) = span(a_start, a_len);
+    let (b0, b1) = span(b_start, b_len);
+    a0 <= b1 && b0 <= a1
+}
+
+/// ¿Línea `n` dentro de alguno de los rangos (no vacíos) que dan los bloques?
+fn in_ranges(n: u32, mut ranges: impl Iterator<Item = (u32, u32)>) -> bool {
+    ranges.any(|(start, len)| len > 0 && (start..start + len).contains(&n))
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "lo usa la vista en la tarea siguiente")
+)]
+impl File {
+    /// ¿La línea `line` del bloque `hunk` (del diff que se ve) está en el índice? Añadida:
+    /// sí si el diff índice → árbol no la añade. Quitada: sí si el diff `HEAD` → índice la
+    /// quita. Contexto, sin seguir o fuera de rango: no.
+    pub fn line_staged(&self, hunk: usize, line: usize) -> bool {
+        if self.status == Status::Untracked {
+            return false;
+        }
+        let Some(l) = self.hunks.get(hunk).and_then(|h| h.lines.get(line)) else {
+            return false;
+        };
+        let ix = &self.index;
+        match (l.kind, l.old, l.new) {
+            (Kind::Added, _, Some(n)) => {
+                !in_ranges(n, ix.unstaged.iter().map(|r| (r.new_start, r.new_len)))
+            }
+            (Kind::Removed, Some(m), _) => {
+                in_ranges(m, ix.staged.iter().map(|r| (r.old_start, r.old_len)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Las marcas de las líneas cambiadas de un bloque.
+    fn hunk_marks(&self, hunk: usize) -> impl Iterator<Item = bool> + '_ {
+        let lines = self.hunks.get(hunk).map_or(&[][..], |h| &h.lines[..]);
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.kind != Kind::Context)
+            .map(move |(i, _)| self.line_staged(hunk, i))
+    }
+
+    /// «preparado» si lo están todas sus líneas cambiadas, «parcial» si unas sí y otras no.
+    pub fn hunk_stage(&self, hunk: usize) -> Stage {
+        Stage::of(self.hunk_marks(hunk))
+    }
+
+    /// Lo mismo sobre todas las líneas cambiadas del archivo. Sin líneas que mirar (binario,
+    /// renombrado sin cambios, cambio de modo), según en qué diffs sale el archivo.
+    pub fn stage(&self) -> Stage {
+        if self.status == Status::Untracked {
+            return Stage::None;
+        }
+        let has_lines = self
+            .hunks
+            .iter()
+            .any(|h| h.lines.iter().any(|l| l.kind != Kind::Context));
+        if has_lines {
+            return Stage::of((0..self.hunks.len()).flat_map(|h| self.hunk_marks(h)));
+        }
+        let ix = &self.index;
+        match (ix.staged_header.is_empty(), ix.unstaged_header.is_empty()) {
+            (false, true) => Stage::Full,
+            (false, false) => Stage::Partial,
+            _ => Stage::None,
+        }
+    }
+
+    /// Rango viejo (`HEAD`) de un bloque del diff que se ve: inicio y número de líneas.
+    fn old_range(&self, hunk: usize) -> (u32, u32) {
+        let h = &self.hunks[hunk];
+        let len = h.lines.iter().filter(|l| l.kind != Kind::Added).count() as u32;
+        (h.old_start, len)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +360,7 @@ fn blank(path: String) -> File {
         added: 0,
         removed: 0,
         hunks: Vec::new(),
+        index: Index::default(),
     }
 }
 
@@ -315,6 +461,64 @@ pub fn parse(text: &str) -> Vec<File> {
     files
 }
 
+/// Ruta, cabecera y bloques de cada archivo de un `git diff -U0`.
+type RawFile = (String, String, Vec<RawHunk>);
+
+/// Interpreta la salida de `git diff -U0` guardando el texto crudo: la cabecera de cada
+/// archivo (de `diff --git` al primer `@@`) y cada bloque con su `@@`, con los finales de
+/// línea intactos (`\r` incluido) para rehacer un parche que `git apply` acepte.
+fn parse_raw(text: &str) -> Vec<RawFile> {
+    let mut files: Vec<RawFile> = Vec::new();
+    let mut old_path: Option<String> = None;
+    let mut in_hunk = false;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches('\n').trim_end_matches('\r');
+        if let Some(rest) = bare.strip_prefix("diff --git ") {
+            files.push((guess_path(rest), line.to_string(), Vec::new()));
+            old_path = None;
+            in_hunk = false;
+            continue;
+        }
+        let Some((path, header, hunks)) = files.last_mut() else {
+            continue;
+        };
+        if let Some(r) = bare.strip_prefix("@@ ") {
+            let Some((old, new)) = r.split_once(" @@").and_then(|(r, _)| r.split_once(' ')) else {
+                continue;
+            };
+            let (old_start, old_len) = parse_range(old);
+            let (new_start, new_len) = parse_range(new);
+            hunks.push(RawHunk {
+                old_start,
+                old_len,
+                new_start,
+                new_len,
+                text: line.to_string(),
+            });
+            in_hunk = true;
+            continue;
+        }
+        if in_hunk {
+            if let Some(h) = hunks.last_mut() {
+                h.text.push_str(line);
+            }
+            continue;
+        }
+        header.push_str(line);
+        if let Some(p) = bare.strip_prefix("rename to ") {
+            *path = header_path(p, false).unwrap_or_default();
+        } else if let Some(p) = bare.strip_prefix("--- ") {
+            old_path = header_path(p, true);
+        } else if let Some(p) = bare
+            .strip_prefix("+++ ")
+            .and_then(|p| header_path(p, true).or_else(|| old_path.clone()))
+        {
+            *path = p;
+        }
+    }
+    files
+}
+
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
         .arg("--no-optional-locks")
@@ -406,21 +610,42 @@ pub fn load(dir: &Path) -> Option<Diff> {
     } else {
         EMPTY_TREE
     };
-    let out = git(
-        &root,
-        &[
-            "diff",
-            base,
-            "-U3",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            // Fijos: `diff.mnemonicPrefix` o `diff.noprefix` del usuario cambiarían las rutas.
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ],
-    )?;
-    let mut files = parse(&String::from_utf8_lossy(&out));
+    // Lo que hay en el índice sale de dos diffs más, sin contexto (baratos): corren a la vez
+    // que el que se ve, en hilos que acaban aquí mismo (el tiempo de `load` no se suma).
+    let (out, mut unstaged, mut staged) = std::thread::scope(|s| {
+        let unstaged = s.spawn(|| raw_diff(&root, &[]));
+        let staged = s.spawn(|| raw_diff(&root, &["--cached", base]));
+        let out = git(
+            &root,
+            &[
+                "diff",
+                base,
+                "-U3",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                // Fijos: `diff.mnemonicPrefix` o `diff.noprefix` del usuario cambiarían las rutas.
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ],
+        );
+        (
+            out,
+            unstaged.join().unwrap_or_default(),
+            staged.join().unwrap_or_default(),
+        )
+    });
+    let mut files = parse(&String::from_utf8_lossy(&out?));
+    for f in files.iter_mut() {
+        if let Some((_, header, hunks)) = unstaged.remove(&f.path) {
+            f.index.unstaged_header = header;
+            f.index.unstaged = hunks;
+        }
+        if let Some((_, header, hunks)) = staged.remove(&f.path) {
+            f.index.staged_header = header;
+            f.index.staged = hunks;
+        }
+    }
     // Un `stat` por archivo con cambios, aquí en el hilo: así la interfaz sabe sin leer nada
     // qué tramos sin cambios se pueden abrir.
     for f in files.iter_mut().filter(|f| f.status != Status::Deleted) {
@@ -438,6 +663,162 @@ pub fn load(dir: &Path) -> Option<Diff> {
         }
     }
     Some(Diff { root, files })
+}
+
+/// `git diff -U0 <extra>` desde la raíz, por ruta. Vacío si git falla.
+fn raw_diff(root: &Path, extra: &[&str]) -> std::collections::HashMap<String, RawFile> {
+    let mut args = vec!["diff"];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&[
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]);
+    let Some(out) = git(root, &args) else {
+        return Default::default();
+    };
+    parse_raw(&String::from_utf8_lossy(&out))
+        .into_iter()
+        .map(|f| (f.0.clone(), f))
+        .collect()
+}
+
+/// Qué hacer con `s`. `hunks` vacío = el archivo entero.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "lo usa la vista en la tarea siguiente")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageOp {
+    pub path: String,
+    /// Índices de bloques de `File::hunks` (del diff que se ve).
+    pub hunks: Vec<usize>,
+}
+
+/// Una orden de git que escribe el índice: sin `--no-optional-locks` (tiene que tomar el
+/// candado), con `stdin` como entrada si lo hay, y el error de git (stderr) si falla.
+fn git_write(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<(), String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["-c", "core.quotePath=false"])
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // git apply lee el parche entero antes de escribir nada: no hay atasco con stderr.
+        pipe.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("git {} ({})", args[0], out.status)
+        } else {
+            err
+        })
+    }
+}
+
+/// `git apply --cached --unidiff-zero` de la cabecera más esos bloques (al revés para quitar).
+fn apply_hunks(root: &Path, header: &str, hunks: &[&RawHunk], reverse: bool) -> Result<(), String> {
+    if hunks.is_empty() {
+        return Ok(());
+    }
+    let mut patch = header.to_string();
+    for h in hunks {
+        patch.push_str(&h.text);
+    }
+    let mut args = vec!["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn"];
+    if reverse {
+        args.push("--reverse");
+    }
+    args.push("-");
+    git_write(root, &args, Some(&patch))
+}
+
+/// Prepara o quita del índice, según el estado: si algún bloque elegido (o el archivo, con
+/// `hunks` vacío) no está entero preparado, prepara lo que falta (los bloques índice → árbol
+/// que se solapan con ellos por el lado nuevo); si lo están todos, los quita (los bloques
+/// `HEAD` → índice que se solapan por el lado viejo). Sin seguir: se añade entero. Binarios y
+/// renombrados: solo el archivo entero. Corre git y espera: para un hilo aparte.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "lo usa la vista en la tarea siguiente")
+)]
+pub fn apply_stage(root: &Path, file: &File, op: &StageOp) -> Result<(), String> {
+    let path = op.path.as_str();
+    if file.status == Status::Untracked {
+        return git_write(root, &["add", "--", path], None);
+    }
+    let whole = op.hunks.is_empty() || file.binary || matches!(file.status, Status::Renamed { .. });
+    let ix = &file.index;
+    if whole {
+        let mut paths = vec![path];
+        if let Status::Renamed { from } = &file.status {
+            paths.insert(0, from.as_str());
+        }
+        if file.stage() != Stage::Full {
+            let mut args = vec!["add", "-A", "--"];
+            args.extend(paths);
+            return git_write(root, &args, None);
+        }
+        let has_head = git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_some();
+        if !has_head {
+            return git_write(root, &["rm", "--cached", "-q", "--", path], None);
+        }
+        if ix.staged.is_empty() || file.binary || paths.len() > 1 {
+            let mut args = vec!["reset", "-q", "--"];
+            args.extend(paths);
+            return git_write(root, &args, None);
+        }
+        let all: Vec<&RawHunk> = ix.staged.iter().collect();
+        return apply_hunks(root, &ix.staged_header, &all, true);
+    }
+    let chosen: Vec<usize> = op
+        .hunks
+        .iter()
+        .copied()
+        .filter(|&h| h < file.hunks.len())
+        .collect();
+    if chosen.iter().any(|&h| file.hunk_stage(h) != Stage::Full) {
+        let pick: Vec<&RawHunk> = ix
+            .unstaged
+            .iter()
+            .filter(|r| {
+                chosen.iter().any(|&h| {
+                    let v = &file.hunks[h];
+                    overlaps(v.new_start, v.new_len, r.new_start, r.new_len)
+                })
+            })
+            .collect();
+        apply_hunks(root, &ix.unstaged_header, &pick, false)
+    } else {
+        let pick: Vec<&RawHunk> = ix
+            .staged
+            .iter()
+            .filter(|r| {
+                chosen.iter().any(|&h| {
+                    let (start, len) = file.old_range(h);
+                    overlaps(start, len, r.old_start, r.old_len)
+                })
+            })
+            .collect();
+        apply_hunks(root, &ix.staged_header, &pick, true)
+    }
 }
 
 /// Entre dos consultas seguidas: en repos grandes `git diff` no es gratis.
@@ -1004,5 +1385,263 @@ index 1111111..2222222 100644
         assert_eq!(text.chars().count(), MAX_LINE_CHARS + 1);
         assert!(text.ends_with('\u{2026}'));
         assert_eq!(cut("corta"), "corta");
+    }
+
+    /// Salida de `git` en una prueba (falla si git falla).
+    fn salida(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "core.quotePath=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} falló");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn lineas(n: u32) -> String {
+        (1..=n).map(|i| format!("l{i}\n")).collect()
+    }
+
+    /// `lineas(n)` con la línea `i` (desde 1) cambiada por `por`.
+    fn con(n: u32, cambios: &[(u32, &str)]) -> String {
+        (1..=n)
+            .map(|i| match cambios.iter().find(|(j, _)| *j == i) {
+                Some((_, t)) => format!("{t}\n"),
+                None => format!("l{i}\n"),
+            })
+            .collect()
+    }
+
+    fn archivo<'a>(d: &'a Diff, ruta: &str) -> &'a File {
+        d.files.iter().find(|f| f.path == ruta).unwrap()
+    }
+
+    fn op(ruta: &str, hunks: &[usize]) -> StageOp {
+        StageOp {
+            path: ruta.into(),
+            hunks: hunks.to_vec(),
+        }
+    }
+
+    #[test]
+    fn linea_preparada_por_lado() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), lineas(20)).unwrap();
+        commit_all(&dir);
+        // Dos líneas añadidas tras la 3 y la 5 quitada; todo al índice.
+        let mut v: Vec<String> = lineas(20).lines().map(String::from).collect();
+        v.remove(4);
+        v.insert(3, "A".into());
+        v.insert(4, "B".into());
+        std::fs::write(dir.join("a.txt"), v.join("\n") + "\n").unwrap();
+        run(&dir, &["add", "a.txt"]);
+        // Luego se cambia la 7 (HEAD), en el mismo bloque, sin preparar.
+        let i7 = v.iter().position(|l| l == "l7").unwrap();
+        v[i7] = "X7".into();
+        std::fs::write(dir.join("a.txt"), v.join("\n") + "\n").unwrap();
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "a.txt");
+        assert_eq!(f.hunks.len(), 1);
+        let h = &f.hunks[0];
+        let marca = |pred: &dyn Fn(&Line) -> bool| {
+            let i = h.lines.iter().position(pred).unwrap();
+            f.line_staged(0, i)
+        };
+        assert!(marca(&|l| l.kind == Kind::Added && l.text == "A"));
+        assert!(marca(&|l| l.kind == Kind::Added && l.text == "B"));
+        assert!(marca(&|l| l.kind == Kind::Removed && l.text == "l5"));
+        assert!(!marca(&|l| l.kind == Kind::Removed && l.text == "l7"));
+        assert!(!marca(&|l| l.kind == Kind::Added && l.text == "X7"));
+        assert!(!marca(&|l| l.kind == Kind::Context));
+        assert_eq!(f.hunk_stage(0), Stage::Partial);
+        assert_eq!(f.stage(), Stage::Partial);
+    }
+
+    /// Repo con `a.txt` de 100 líneas y cambios sin preparar en la 5 y la 90.
+    fn dos_bloques() -> PathBuf {
+        let dir = repo();
+        std::fs::write(dir.join("a.txt"), lineas(100)).unwrap();
+        commit_all(&dir);
+        std::fs::write(
+            dir.join("a.txt"),
+            con(100, &[(5, "cinco"), (90, "noventa")]),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn preparar_un_bloque_solo() {
+        let dir = dos_bloques();
+        let _g = Limpiar(dir.clone());
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "a.txt");
+        assert_eq!(f.hunks.len(), 2);
+        assert_eq!(f.stage(), Stage::None);
+        apply_stage(&d.root, f, &op("a.txt", &[0])).unwrap();
+        assert_eq!(
+            salida(&dir, &["diff", "--cached", "--name-only"]),
+            "a.txt\n"
+        );
+        let cached = salida(&dir, &["diff", "--cached", "-U0"]);
+        assert!(cached.contains("@@ -5 +5 @@"), "{cached}");
+        assert!(
+            !cached.contains("noventa") && !cached.contains("-l90"),
+            "{cached}"
+        );
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "a.txt");
+        assert_eq!(f.hunk_stage(0), Stage::Full);
+        assert_eq!(f.hunk_stage(1), Stage::None);
+        assert_eq!(f.stage(), Stage::Partial);
+    }
+
+    #[test]
+    fn quitar_un_bloque_preparado() {
+        let dir = dos_bloques();
+        let _g = Limpiar(dir.clone());
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[0])).unwrap();
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[0])).unwrap();
+        assert_eq!(salida(&dir, &["diff", "--cached"]), "");
+        // El árbol de trabajo no se toca.
+        let d = load(&dir).unwrap();
+        assert_eq!(archivo(&d, "a.txt").hunks.len(), 2);
+        assert_eq!(archivo(&d, "a.txt").stage(), Stage::None);
+    }
+
+    #[test]
+    fn parcial_prepara_lo_que_falta() {
+        let dir = dos_bloques();
+        let _g = Limpiar(dir.clone());
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[0])).unwrap();
+        // Una línea más en el bloque ya preparado.
+        let mut t = con(100, &[(5, "cinco"), (90, "noventa")]);
+        t = t.replacen("l6\n", "l6\nnueva\n", 1);
+        std::fs::write(dir.join("a.txt"), &t).unwrap();
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "a.txt");
+        assert_eq!(f.hunk_stage(0), Stage::Partial);
+        apply_stage(&d.root, f, &op("a.txt", &[0])).unwrap();
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "a.txt");
+        assert_eq!(f.hunk_stage(0), Stage::Full);
+        // Solo lo que faltaba: el otro bloque sigue sin preparar.
+        assert_eq!(f.hunk_stage(1), Stage::None);
+    }
+
+    #[test]
+    fn archivo_entero_y_sin_seguir() {
+        let dir = dos_bloques();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("nuevo.txt"), "x\n").unwrap();
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[])).unwrap();
+        let n = archivo(&d, "nuevo.txt");
+        assert_eq!(n.stage(), Stage::None);
+        assert!(!n.line_staged(0, 0));
+        // Sin seguir: entero aunque se pida un bloque.
+        apply_stage(&d.root, n, &op("nuevo.txt", &[0])).unwrap();
+        assert_eq!(salida(&dir, &["diff", "--name-only"]), "");
+        assert!(
+            salida(&dir, &["ls-files"])
+                .lines()
+                .any(|l| l == "nuevo.txt")
+        );
+        let d = load(&dir).unwrap();
+        assert_eq!(archivo(&d, "a.txt").stage(), Stage::Full);
+        assert_eq!(archivo(&d, "nuevo.txt").stage(), Stage::Full);
+        // Entero otra vez: se quita.
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[])).unwrap();
+        assert_eq!(
+            salida(&dir, &["diff", "--cached", "--name-only"]),
+            "nuevo.txt\n"
+        );
+    }
+
+    #[test]
+    fn repo_sin_commits_prepara_y_quita() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "uno\ndos\n").unwrap();
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[])).unwrap();
+        assert_eq!(salida(&dir, &["ls-files"]), "a.txt\n");
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "a.txt");
+        assert_eq!(f.status, Status::Added);
+        assert_eq!(f.stage(), Stage::Full);
+        assert!(f.line_staged(0, 0));
+        apply_stage(&d.root, f, &op("a.txt", &[])).unwrap();
+        assert_eq!(salida(&dir, &["ls-files"]), "");
+        // Por bloque también entra y sale.
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[])).unwrap();
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[0])).unwrap();
+        assert_eq!(salida(&dir, &["ls-files"]), "");
+    }
+
+    #[test]
+    fn ruta_con_espacios_y_acentos_aplica() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        let ruta = "mis notas/canción.md";
+        std::fs::create_dir_all(dir.join("mis notas")).unwrap();
+        std::fs::write(dir.join(ruta), lineas(30)).unwrap();
+        commit_all(&dir);
+        std::fs::write(dir.join(ruta), con(30, &[(2, "dos"), (25, "veinticinco")])).unwrap();
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, ruta), &op(ruta, &[1])).unwrap();
+        assert_eq!(
+            salida(&dir, &["diff", "--cached", "--name-only"]),
+            format!("{ruta}\n")
+        );
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, ruta);
+        assert_eq!(
+            (f.hunk_stage(0), f.hunk_stage(1)),
+            (Stage::None, Stage::Full)
+        );
+        apply_stage(&d.root, f, &op(ruta, &[1])).unwrap();
+        assert_eq!(salida(&dir, &["diff", "--cached"]), "");
+    }
+
+    #[test]
+    fn fin_de_linea_crlf_aplica() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        let crlf = |t: String| t.replace('\n', "\r\n");
+        std::fs::write(dir.join("a.txt"), crlf(lineas(30))).unwrap();
+        commit_all(&dir);
+        std::fs::write(dir.join("a.txt"), crlf(con(30, &[(3, "tres"), (28, "x")]))).unwrap();
+        let d = load(&dir).unwrap();
+        apply_stage(&d.root, archivo(&d, "a.txt"), &op("a.txt", &[0])).unwrap();
+        let d = load(&dir).unwrap();
+        let f = archivo(&d, "a.txt");
+        assert_eq!(
+            (f.hunk_stage(0), f.hunk_stage(1)),
+            (Stage::Full, Stage::None)
+        );
+    }
+
+    #[test]
+    fn index_lock_da_error_sin_colgar() {
+        let dir = dos_bloques();
+        let _g = Limpiar(dir.clone());
+        let d = load(&dir).unwrap();
+        std::fs::write(dir.join(".git/index.lock"), "").unwrap();
+        let f = archivo(&d, "a.txt");
+        for o in [op("a.txt", &[0]), op("a.txt", &[])] {
+            let t = Instant::now();
+            let e = apply_stage(&d.root, f, &o).unwrap_err();
+            assert!(t.elapsed() < Duration::from_secs(2));
+            assert!(e.contains("index.lock"), "{e}");
+        }
     }
 }
