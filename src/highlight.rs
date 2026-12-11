@@ -287,20 +287,44 @@ fn crear(id: Id) -> Option<HighlightConfiguration> {
 /// clave, que a su vez quedaba como `@type`. Aquí se captura solo la clave, al final,
 /// porque gana el último patrón que casa con un nodo.
 fn toml_query() -> String {
-    let original =
-        tree_sitter_toml_ng::HIGHLIGHTS_QUERY.replace("(pair\n  (bare_key)) @property", "");
+    let viejo = "(pair\n  (bare_key)) @property";
+    debug_assert!(
+        tree_sitter_toml_ng::HIGHLIGHTS_QUERY.contains(viejo),
+        "la consulta de tree-sitter-toml-ng cambió"
+    );
+    let original = tree_sitter_toml_ng::HIGHLIGHTS_QUERY.replace(viejo, "");
     format!("{original}\n(pair (bare_key) @property)")
 }
 
-/// En la gramática de bloque, el nodo `inline` tiene hijos anónimos que cubren su texto;
-/// sin `include-children`, tree-sitter-highlight los quita del rango inyectado y la
-/// gramática en línea (énfasis, código) no veía nada. Helix usa para lo mismo
+/// En la gramática de bloque, los nodos que se inyectan (`inline`, el contenido de un
+/// bloque de código y el HTML) tienen hijos anónimos que cubren su texto; sin
+/// `include-children`, tree-sitter-highlight los quita del rango inyectado y la gramática
+/// inyectada veía el texto cortado (o nada). Helix usa para lo mismo
 /// `include-unnamed-children`, que tree-sitter-highlight no tiene.
 fn md_inyecciones() -> String {
-    tree_sitter_md::INJECTION_QUERY_BLOCK.replace(
-        "(#set! injection.language \"markdown_inline\")",
-        "(#set! injection.language \"markdown_inline\")\n  (#set! injection.include-children)",
-    )
+    let mut q = tree_sitter_md::INJECTION_QUERY_BLOCK.to_string();
+    for (viejo, nuevo) in [
+        (
+            "(code_fence_content) @injection.content)",
+            "(code_fence_content) @injection.content\n  (#set! injection.include-children))",
+        ),
+        (
+            "(#set! injection.language \"html\")",
+            "(#set! injection.language \"html\")\n  (#set! injection.include-children)",
+        ),
+        (
+            "(#set! injection.language \"markdown_inline\")",
+            "(#set! injection.language \"markdown_inline\")\n  (#set! injection.include-children)",
+        ),
+    ] {
+        let antes = q.len();
+        q = q.replace(viejo, nuevo);
+        debug_assert!(
+            q.len() != antes,
+            "la consulta de tree-sitter-md cambió: {viejo}"
+        );
+    }
+    q
 }
 
 fn config(id: Id) -> Option<&'static HighlightConfiguration> {
@@ -342,9 +366,11 @@ fn tramos(
         inicios.pop(); // Tras el último `\n` no hay otra línea.
     }
     let fin_de = |linea: usize| {
-        let fin = inicios.get(linea + 1).map_or(text.len(), |&i| i - 1);
-        let contenido = &text[inicios[linea]..fin];
-        inicios[linea] + contenido.strip_suffix('\r').unwrap_or(contenido).len()
+        // Sin `\n` ni `\r` finales, también en la última línea de un texto que acaba en `\n`.
+        let fin = inicios.get(linea + 1).copied().unwrap_or(text.len());
+        let c = &text[inicios[linea]..fin];
+        let c = c.strip_suffix('\n').unwrap_or(c);
+        inicios[linea] + c.strip_suffix('\r').unwrap_or(c).len()
     };
     let mut out: Vec<Vec<Span>> = vec![Vec::new(); inicios.len()];
     let eventos = h
@@ -564,6 +590,48 @@ mod tests {
         assert!(tiene(&l, "number", Class::Type), "{l:?}");
         assert!(tiene(&l, "f", Class::Function), "{l:?}");
         assert!(tiene(&l, "1", Class::Constant), "{l:?}");
+    }
+
+    #[test]
+    fn ningun_tramo_pasa_del_fin_de_su_linea() {
+        let casos = [
+            ("a.py", "x = 1 # c\r\n"),
+            ("a.rs", "let a = 1; // c\r\n"),
+            ("a.yaml", "a: |\n  bloque\n"),
+            ("a.sh", "cat <<EOF\nhola\n"),
+            ("a.rs", "/* sin cerrar\r\n"),
+        ];
+        for (ruta, texto) in casos {
+            let lineas: Vec<&str> = texto.lines().collect();
+            let todo = spans(&lang_for(ruta).unwrap(), texto);
+            assert!(todo.iter().any(|l| !l.is_empty()), "{ruta}: {todo:?}");
+            for (i, l) in todo.iter().enumerate() {
+                for s in l {
+                    assert!(s.end as usize <= lineas[i].len(), "{ruta} {texto:?}: {s:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_bloque_de_codigo_entero() {
+        let md = lang_for("a.md").unwrap();
+        let text = "```rust\nfn x() { /* a */ }\n```\n";
+        let l = clases(&md, text, 1);
+        assert!(tiene(&l, "fn", Class::Keyword), "{l:?}");
+        assert!(tiene(&l, "x", Class::Function), "{l:?}");
+        assert!(tiene(&l, "/* a */", Class::Comment), "{l:?}");
+        let text = "```html\n<a href=\"x\">t</a>\n```\n";
+        let l = clases(&md, text, 1);
+        assert!(tiene(&l, "href", Class::Property), "{l:?}");
+    }
+
+    #[test]
+    fn toml_el_igual_no_lleva_color() {
+        let toml = lang_for("a.toml").unwrap();
+        let text = "nombre = \"x\"";
+        let l = spans(&toml, text);
+        assert!(l[0].iter().all(|s| !(s.start..s.end).contains(&7)), "{l:?}");
     }
 
     #[test]
