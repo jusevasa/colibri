@@ -366,7 +366,7 @@ fn finish(mut f: File, bytes: u64, out: &mut Vec<File>) {
 }
 
 /// El texto de una línea, cortado a `MAX_LINE_CHARS` caracteres con «…» al final.
-fn cut(s: &str) -> String {
+pub fn cut(s: &str) -> String {
     match s.char_indices().nth(MAX_LINE_CHARS) {
         Some((i, _)) => format!("{}\u{2026}", &s[..i]),
         None => s.to_string(),

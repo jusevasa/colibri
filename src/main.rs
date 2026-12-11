@@ -1488,7 +1488,8 @@ impl App {
         if self.script.is_some() {
             eprintln!("guion: pregunta {q:?}");
         }
-        self.w.overlay = overlay::Overlay::Ask { q, then, sel: 0 };
+        let sel = q.initial();
+        self.w.overlay = overlay::Overlay::Ask { q, then, sel };
         self.show_question();
         false
     }
@@ -1581,7 +1582,8 @@ impl App {
             diff_view::Outcome::Go => self.proceed(then),
             diff_view::Outcome::Stop => {}
             diff_view::Outcome::Ask(q) => {
-                self.w.overlay = overlay::Overlay::Ask { q, then, sel: 0 };
+                let sel = q.initial();
+                self.w.overlay = overlay::Overlay::Ask { q, then, sel };
                 self.show_question();
             }
             // El cierre se detiene; el aviso, en el panel de esa pestaña, a la vista.
@@ -1720,13 +1722,21 @@ impl App {
                     return;
                 };
                 st.pick(&d, n);
-                if st.start_edit(&d, None) {
-                    st.focus = true;
-                    // Como el doble clic, que quita el foco de egui a la terminal: sin esto,
-                    // tras devolverle el teclado (Esc) el panel no lo recuperaba (`diff_free`).
-                    ctx.memory_mut(|m| m.request_focus(diff_view::keys_id()));
-                } else {
-                    eprintln!("guion: diff edit {n}? (no se puede editar)");
+                match st.try_edit(&d, None) {
+                    Ok(()) => {
+                        st.focus = true;
+                        // Como el doble clic, que quita el foco de egui a la terminal: sin
+                        // esto, tras devolverle el teclado (Esc) el panel no lo recuperaba
+                        // (`diff_free`).
+                        ctx.memory_mut(|m| m.request_focus(diff_view::keys_id()));
+                    }
+                    Err(diff_view::Refusal::Cant) => {
+                        eprintln!("guion: diff edit {n}? (no se puede editar)");
+                    }
+                    Err(diff_view::Refusal::Stale) => {
+                        eprintln!("guion: diff edit {n}? (el archivo cambió; se espera el diff)");
+                        self.diff_stale();
+                    }
                 }
             }
             // Como ⌘S.
@@ -1844,12 +1854,30 @@ impl App {
         if !matches!(self.w.overlay, overlay::Overlay::None) {
             self.cancel_overlay();
         }
+        let q = diff_view::Question::Changed(path);
         self.w.overlay = overlay::Overlay::Ask {
-            q: diff_view::Question::Changed(path),
+            sel: q.initial(),
+            q,
             then: overlay::Then::Save(tab),
-            sel: 0,
         };
         self.show_question();
+    }
+
+    /// Pone el aviso «hay algo sin guardar» que mira «Salir» (`macos::install_quit_guard`).
+    /// Al principio de `logic` y al final de `ui`: lo escrito o guardado en esta pasada cuenta
+    /// ya, sin esperar a la siguiente.
+    fn sync_unsaved(&self) {
+        macos::set_unsaved(self.diff_tabs.values().any(|st| st.has_unsaved()));
+    }
+
+    /// `e` cayó en un archivo que cambió en el disco desde el diff que se ve: lo dice en el pie
+    /// y pide el diff en el acto (con él ya se puede editar).
+    fn diff_stale(&mut self) {
+        if let Some(tab) = self.active_id() {
+            self.diff_notice(tab, i18n::t().chrome.diff_edit_stale.to_string(), 3);
+        }
+        self.w.diff_kick = true;
+        self.w.ctx.request_repaint();
     }
 
     /// Aviso en el pie del panel de cambios de la pestaña `tab` durante `secs` segundos.
@@ -3870,7 +3898,7 @@ impl shell::App for App {
     fn logic(&mut self, win: WindowId, ctx: &egui::Context) {
         self.enter(win);
         // «Salir» (⌘Q, el Dock, cerrar sesión) mira esto antes de dejar salir.
-        macos::set_unsaved(self.diff_tabs.values().any(|st| st.has_unsaved()));
+        self.sync_unsaved();
         // Cerrar la ventana (botón rojo, ⌘⇧W, el guion) con cambios sin guardar en alguna de
         // sus pestañas: se cancela el cierre y se pregunta. Tras «Guardar» o «Descartar» la
         // pregunta vuelve a pedir el cierre, que ya pasa.
@@ -4132,6 +4160,7 @@ impl shell::App for App {
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
         if self.w.sessions.is_empty() {
+            self.sync_unsaved();
             return;
         }
         // Archivos soltados desde Finder (o una captura arrastrada): se pegan sus rutas,
@@ -4465,10 +4494,23 @@ impl shell::App for App {
                         self.diff_notice(tab, i18n::t().chrome.diff_cant_edit.to_string(), 3);
                     }
                 }
+                diff_view::Action::StaleEdit => self.diff_stale(),
                 diff_view::Action::Save => next = self.diff_save(),
                 diff_view::Action::SaveConflict(path) => self.ask_conflict(path),
                 diff_view::Action::None => {}
             }
+        }
+        // ⌘Z dejó un archivo sin cambios: su diff estuvo congelado mientras los tuvo (el agente
+        // pudo escribirlo entretanto). Diff en el acto y se vuelve a mezclar aunque llegue igual.
+        if self
+            .diff_state()
+            .is_some_and(diff_view::State::take_remerge)
+        {
+            self.w.diff_kick = true;
+            if let Some((_, version, _)) = &mut self.w.diff_shown {
+                *version = u64::MAX;
+            }
+            ctx.request_repaint();
         }
         // La ventana de composición del sistema (acentos, emoji) va al cursor del panel
         // mientras se edita; la terminal, que se pinta después del panel, la puso en el suyo.
@@ -4525,6 +4567,7 @@ impl shell::App for App {
         if let Some(t) = tick_for(egui_ring, any_busy, ring::clock(), focused) {
             ctx.request_repaint_after(t);
         }
+        self.sync_unsaved();
     }
 }
 

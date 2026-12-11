@@ -439,6 +439,16 @@ impl Buffer {
         true
     }
 
+    /// Si el disco aún tiene lo leído o lo último guardado: misma huella e inodo. Falso si
+    /// otro lo escribió (aunque sea con el mismo texto), lo sustituyó o lo borró.
+    pub fn on_disk(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok_and(|m| self.same(&m))
+    }
+
+    fn same(&self, meta: &std::fs::Metadata) -> bool {
+        Stamp::of(meta) == self.stamp && meta.ino() == self.ino
+    }
+
     /// Si el texto (o algún final de línea) es distinto del que hay en el disco (el leído o
     /// el último guardado).
     pub fn dirty(&self) -> bool {
@@ -515,7 +525,7 @@ impl Buffer {
         let now = std::fs::symlink_metadata(&self.path);
         let mode = match &now {
             Ok(meta) => {
-                if !force && (Stamp::of(meta) != self.stamp || meta.ino() != self.ino) {
+                if !force && !self.same(meta) {
                     return Err(SaveError::Changed);
                 }
                 meta.permissions().mode() & 0o7777

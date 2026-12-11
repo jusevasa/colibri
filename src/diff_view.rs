@@ -148,6 +148,31 @@ fn leading_indent(text: &str) -> &str {
     &text[..end]
 }
 
+/// Por qué `State::try_edit` no empezó a editar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refusal {
+    /// La fila o el archivo no se pueden editar.
+    Cant,
+    /// El archivo cambió en el disco desde el diff que se ve: hay que esperar al nuevo.
+    Stale,
+}
+
+/// El disco (`lines`, el archivo recién leído) tiene lo que el diff enseña de `f` en su lado
+/// nuevo: cada línea de contexto o añadida, en su número. Si no, el agente lo escribió desde
+/// la consulta y las filas del diff caerían en otras líneas del `Buffer`.
+fn matches_disk(f: &File, lines: &[String]) -> bool {
+    f.hunks.iter().flat_map(|h| &h.lines).all(|l| match l.new {
+        None => true,
+        Some(n) => lines
+            .get((n as usize).wrapping_sub(1))
+            // Un `\r` suelto al final de un archivo sin salto final: el `Buffer` lo conserva y
+            // el diff (`str::lines` sobre «\r\n\\ No newline…») no.
+            .is_some_and(|t| {
+                diff::cut(t) == l.text || diff::cut(t.trim_end_matches('\r')) == l.text
+            }),
+    })
+}
+
 /// Se puede editar el archivo: ni binario, ni grande, ni sin leer, ni pesado, ni en conflicto,
 /// ni borrado (y luego, que no pase de `BIG_LINES` líneas, al abrirlo).
 fn editable_file(f: &File) -> bool {
@@ -209,6 +234,9 @@ pub struct State {
     /// Dónde se dibujó el cursor de edición en la última pasada (para la ventana de
     /// composición del sistema).
     pub caret: Option<Rect>,
+    /// Un archivo volvió a quedar sin cambios (⌘Z hasta el principio): mientras tuvo cambios
+    /// su diff no se tocó, así que la ventana tiene que volver a mezclar (`take_remerge`).
+    remerge: bool,
 }
 
 /// Anclas (ruta, línea nueva) de la fila elegida y de la que fija la vista.
@@ -610,6 +638,12 @@ impl State {
             .min()
     }
 
+    /// Un archivo volvió a quedar sin cambios desde la última llamada: la ventana pide el
+    /// diff en el acto y lo vuelve a mezclar aunque llegue igual (como tras «Descartar»).
+    pub fn take_remerge(&mut self) -> bool {
+        std::mem::take(&mut self.remerge)
+    }
+
     /// Hay un archivo con el cursor: las teclas van al texto.
     pub fn editing(&self) -> bool {
         self.editing.is_some()
@@ -627,28 +661,38 @@ impl State {
         }
     }
 
-    /// `e` o doble clic: edita la fila elegida, con el cursor en `col` (o al final de la
-    /// línea). Falso si la fila no se puede editar o el archivo no se puede abrir (no es
-    /// UTF-8, pasa de `BIG_LINES` líneas…).
+    /// `try_edit` sin el porqué.
+    #[cfg(test)]
     pub fn start_edit(&mut self, diff: &Diff, col: Option<usize>) -> bool {
+        self.try_edit(diff, col).is_ok()
+    }
+
+    /// `e` o doble clic: edita la fila elegida, con el cursor en `col` (o al final de la
+    /// línea). `Refusal::Cant` si la fila no se puede editar o el archivo no se puede abrir
+    /// (no es UTF-8, pasa de `BIG_LINES` líneas…); `Refusal::Stale` si el disco ya no es el
+    /// del diff que se ve (las filas caerían en otras líneas): hay que esperar al diff nuevo.
+    pub fn try_edit(&mut self, diff: &Diff, col: Option<usize>) -> Result<(), Refusal> {
         self.mark = None;
         self.goal = None;
         self.check_root(diff);
         let sel = self.sel;
         let Some(&row) = self.rows(diff).get(sel) else {
-            return false;
+            return Err(Refusal::Cant);
         };
         if !Self::editable_row(diff, row) {
-            return false;
+            return Err(Refusal::Cant);
         }
         let f = &diff.files[row_file(row)];
         let path = diff.root.join(&f.path);
         if self.edit_of(diff, row_file(row)).is_none() {
             let Ok(buf) = Buffer::open(&path) else {
-                return false;
+                return Err(Refusal::Cant);
             };
             if buf.lines().len() > diff::BIG_LINES {
-                return false;
+                return Err(Refusal::Cant);
+            }
+            if !matches_disk(f, buf.lines()) {
+                return Err(Refusal::Stale);
             }
             self.edits.insert(
                 path.clone(),
@@ -659,8 +703,8 @@ impl State {
                     hold: None,
                 },
             );
-            // Sus filas salen ahora del Buffer (son las mismas salvo que el disco cambiara
-            // desde el diff): si la elegida ya no está en su sitio, se busca por su ancla.
+            // Sus filas salen ahora del Buffer (las mismas: el lado nuevo del diff es el del
+            // disco): si aun así la elegida no está en su sitio, se busca por su ancla.
             let anchor = self.anchor_at(diff, sel);
             self.valid = false;
             if self.rows(diff).get(sel) != Some(&row)
@@ -671,20 +715,20 @@ impl State {
         }
         let sel = self.sel;
         let Some(&row) = self.rows(diff).get(sel) else {
-            return false;
+            return Err(Refusal::Cant);
         };
         let Some(b) = self.buf_line(diff, row) else {
-            return false;
+            return Err(Refusal::Cant);
         };
         let Some(e) = self.edits.get_mut(&path) else {
-            return false;
+            return Err(Refusal::Cant);
         };
         let col = col.unwrap_or_else(|| e.buf.lines()[b].chars().count());
         e.buf.set_cursor(Cursor { line: b, col });
         self.editing = Some(path);
         self.preedit.clear();
         self.follow = true;
-        true
+        Ok(())
     }
 
     /// Esc: deja de editar (los cambios siguen sin guardar). Un archivo sin cambios (y sin
@@ -722,6 +766,7 @@ impl State {
             return;
         };
         let b = &mut e.buf;
+        let was = b.dirty();
         match op {
             EditOp::Insert(t) => b.insert(&t),
             EditOp::Newline => {
@@ -748,6 +793,11 @@ impl State {
                 b.redo();
             }
             EditOp::Up | EditOp::Down => {}
+        }
+        // Mientras tuvo cambios su diff se quedó como estaba: si el agente lo escribió
+        // entretanto, se vería el texto de antes sin «● sin guardar». Se vuelve a mezclar.
+        if was && !b.dirty() {
+            self.remerge = true;
         }
         self.valid = false;
         self.follow_cursor(diff, &path);
@@ -895,13 +945,18 @@ impl State {
             match fresh {
                 Some(f) if editable_file(f) => {
                     e.file = f.clone();
-                    match Buffer::open(key) {
-                        Ok(mut fresh) if fresh.lines() != e.buf.lines() => {
-                            fresh.set_cursor(e.buf.cursor());
-                            e.buf = fresh;
+                    // Se relee si el disco ya no es el leído (tamaño, fecha o inodo), aunque el
+                    // texto sea el mismo: el agente pudo cambiar solo los finales de línea o el
+                    // salto final, y con la huella vieja el próximo ⌘S diría que cambió fuera
+                    // (y «Sobrescribir» desharía ese cambio sin verse).
+                    if !e.buf.on_disk() {
+                        match Buffer::open(key) {
+                            Ok(mut fresh) => {
+                                fresh.set_cursor(e.buf.cursor());
+                                e.buf = fresh;
+                            }
+                            Err(_) => gone.push(key.clone()),
                         }
-                        Ok(_) => {}
-                        Err(_) => gone.push(key.clone()),
                     }
                 }
                 _ => gone.push(key.clone()),
@@ -1390,10 +1445,22 @@ pub enum Action {
     Comment(String),
     /// `e` o doble clic en algo que no se puede editar: la ventana lo dice en el pie.
     CantEdit,
+    /// `e` o doble clic en un archivo que cambió en el disco desde el diff que se ve: la
+    /// ventana lo dice en el pie y pide el diff en el acto.
+    StaleEdit,
     /// ⌘S: la ventana guarda (`State::save_current`) y pide el diff en el acto.
     Save,
     /// Al guardar, el archivo (esta ruta) había cambiado en el disco: no se escribió.
     SaveConflict(String),
+}
+
+/// La acción de un `try_edit`: nada si empezó a editar, o el aviso que toca.
+fn refused(r: Result<(), Refusal>) -> Action {
+    match r {
+        Ok(()) => Action::None,
+        Err(Refusal::Cant) => Action::CantEdit,
+        Err(Refusal::Stale) => Action::StaleEdit,
+    }
 }
 
 /// Pregunta antes de perder o pisar cambios sin guardar (la ventana la enseña como un
@@ -1418,11 +1485,21 @@ pub enum Answer {
 }
 
 impl Question {
-    /// Los botones, en el orden en que se ven; el primero es el elegido al abrir.
+    /// Los botones, en el orden en que se ven (el marcado al abrir es `initial`).
     pub fn answers(&self) -> [Answer; 3] {
         match self {
             Question::Unsaved(_) => [Answer::Save, Answer::Discard, Answer::Cancel],
             Question::Changed(_) => [Answer::Overwrite, Answer::Discard, Answer::Cancel],
+        }
+    }
+
+    /// Índice en `answers` del botón marcado al abrir: nunca uno que pierda algo con un Enter
+    /// suelto. «Guardar» al cerrar; «Cancelar» si el archivo cambió fuera (un Enter pensado
+    /// para partir una línea no debe pisar lo que escribió el agente).
+    pub fn initial(&self) -> usize {
+        match self {
+            Question::Unsaved(_) => 0,
+            Question::Changed(_) => 2,
         }
     }
 }
@@ -1509,10 +1586,14 @@ pub fn answer(
         }
         (Question::Changed(path), Answer::Overwrite | Answer::Discard) => {
             let file = Path::new(path);
-            let owner = ids
-                .iter()
-                .copied()
-                .find(|id| tabs.get(id).is_some_and(|st| st.edits.contains_key(file)));
+            // La pestaña donde el archivo tiene cambios sin guardar: otra puede tener una copia
+            // limpia (la de su propio guardado, que espera su diff) y en ella no se escribiría
+            // nada, con lo que la misma pregunta volvería sin fin.
+            let owner = ids.iter().copied().find(|id| {
+                tabs.get(id)
+                    .and_then(|st| st.edits.get(file))
+                    .is_some_and(|e| e.buf.dirty())
+            });
             if let Some(id) = owner
                 && let Some(st) = tabs.get_mut(&id)
             {
@@ -1674,11 +1755,7 @@ fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) -> Action {
         return Action::OpenComment;
     }
     if edit && !state.rows(d).is_empty() {
-        return if state.start_edit(d, None) {
-            Action::None
-        } else {
-            Action::CantEdit
-        };
+        return refused(state.try_edit(d, None));
     }
     // ⌘S sin edición: guarda el archivo de la fila elegida si tiene cambios.
     if ui.input_mut(|i| i.consume_key(cmd, Key::S)) {
@@ -2179,8 +2256,8 @@ fn rows_ui(
         let col = col_of(state, k, click_x(x, k, caret_row));
         state.pick(d, k);
         let moved = state.editing() && state.click_edit(d, k, col);
-        if !moved && !state.start_edit(d, Some(col)) {
-            result = Some(Action::CantEdit);
+        if !moved && let Err(r) = state.try_edit(d, Some(col)) {
+            result = Some(refused(Err(r)));
         }
         state.wheel = false;
         ui.ctx().request_repaint();
@@ -4155,7 +4232,8 @@ mod tests {
         assert_eq!(ask_close(&tabs, &[2]), None);
         // Cerrar la ventana o salir cuenta todas sus pestañas.
         assert_eq!(ask_close(&tabs, &[2, 1]), Some(Question::Unsaved(1)));
-        // Las respuestas, en orden: la primera es la que se elige con Enter.
+        // Las respuestas, en el orden en que se ven (la marcada al abrir, en
+        // `la_pregunta_abre_en_lo_que_no_pierde_nada`).
         assert_eq!(
             Question::Unsaved(1).answers(),
             [Answer::Save, Answer::Discard, Answer::Cancel]
@@ -4299,6 +4377,155 @@ mod tests {
         assert_eq!(tabs[&1].unsaved().len(), 1);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), lineas(20));
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn la_pregunta_abre_en_lo_que_no_pierde_nada() {
+        // Al cerrar, Enter guarda (nunca descarta).
+        let q = Question::Unsaved(1);
+        assert_eq!(q.answers()[q.initial()], Answer::Save);
+        // Si el archivo cambió fuera, Enter no pisa lo del agente: cancela. Los botones
+        // siguen en su orden.
+        let q = Question::Changed("/x".into());
+        assert_eq!(q.answers()[q.initial()], Answer::Cancel);
+        assert_eq!(
+            q.answers(),
+            [Answer::Overwrite, Answer::Discard, Answer::Cancel]
+        );
+    }
+
+    #[test]
+    fn sobrescribir_con_dos_pestanas_escribe_en_la_que_tiene_cambios() {
+        let dir = carpeta("dos-pestanas", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let a = dir.join("a.rs");
+        let ruta = a.display().to_string();
+        // Las dos pestañas abren el archivo; la 1 escribe y guarda (su copia, ya limpia, se
+        // queda: tiene el cursor y espera su diff), y la 2 escribe después.
+        let mut s1 = State::default();
+        let mut s2 = State::default();
+        for s in [&mut s1, &mut s2] {
+            s.rows(&d);
+            s.pick(&d, 4);
+            assert!(s.start_edit(&d, None));
+        }
+        s1.edit(&d, EditOp::Insert("!".into()));
+        assert_eq!(s1.save_current(&d).unwrap(), Some(ruta.clone()));
+        assert!(s1.edits.contains_key(&a) && s1.unsaved().is_empty());
+        s2.edit(&d, EditOp::Insert("?".into()));
+        let mut tabs = HashMap::from([(1, s1), (2, s2)]);
+        // El ⌘S de la 2 choca con lo que guardó la 1.
+        let q = ask_close(&tabs, &[1, 2]).unwrap();
+        let r = answer(&mut tabs, &[1, 2], &q, Answer::Save, true);
+        assert_eq!(r, Outcome::Ask(Question::Changed(ruta.clone())));
+        // «Sobrescribir» escribe en la que tiene los cambios y no vuelve a preguntar.
+        let q = Question::Changed(ruta.clone());
+        assert_eq!(
+            answer(&mut tabs, &[1, 2], &q, Answer::Overwrite, true),
+            Outcome::Go
+        );
+        assert!(std::fs::read_to_string(&a).unwrap().contains("l6?\n"));
+        assert!(tabs[&2].unsaved().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn limpio_se_relee_si_el_disco_cambia_aunque_el_texto_sea_igual() {
+        // El agente reescribe con el mismo texto: solo finales CRLF, sin salto final, o igual.
+        let crlf = lineas(20).replace('\n', "\r\n");
+        let sin_final = lineas(20).trim_end().to_string();
+        for (n, (escrito, esperado)) in [
+            (crlf.clone(), crlf.replace("l6\r\n", "l6x\r\n")),
+            (sin_final.clone(), sin_final.replace("l6\n", "l6x\n")),
+            (lineas(20), lineas(20).replace("l6\n", "l6x\n")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = carpeta(&format!("releer-{n}"), &[("a.rs", &lineas(20))]);
+            let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+            let a = dir.join("a.rs");
+            let mut s = State::default();
+            s.rows(&d);
+            s.pick(&d, 4);
+            assert!(s.start_edit(&d, None));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&a, &escrito).unwrap();
+            let m = s.merge(Arc::new(d.clone()), 0);
+            s.replace(Some(&d), &m);
+            // El cursor sigue en su sitio (final de la línea 6) y ⌘S no ve un cambio fuera:
+            // escribe sobre lo del agente sin deshacerlo.
+            s.edit(&m, EditOp::Insert("x".into()));
+            assert!(
+                s.save_current(&m).unwrap().is_some(),
+                "caso {n}: cambió fuera"
+            );
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), esperado, "caso {n}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn deshacer_hasta_limpio_vuelve_a_mezclar() {
+        let dir = carpeta("deshacer-mezcla", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let a = dir.join("a.rs");
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, None));
+        s.edit(&d, EditOp::Insert("x".into()));
+        assert!(!s.take_remerge());
+        // El agente escribe mientras tiene cambios: el archivo se queda congelado.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&a, lineas(20).replace("l10\n", "del agente\n")).unwrap();
+        let m = s.merge(Arc::new(d.clone()), 0);
+        assert_eq!(s.edits[&a].buf.lines()[9], "l10");
+        // ⌘Z hasta el principio: hay que volver a mezclar (una vez).
+        s.edit(&m, EditOp::Undo);
+        assert!(s.unsaved().is_empty());
+        assert!(s.take_remerge());
+        assert!(!s.take_remerge());
+        // Moverse o rehacer no lo pide; volver a quedar limpio sí.
+        s.edit(&m, EditOp::Left);
+        assert!(!s.take_remerge());
+        s.edit(&m, EditOp::Redo);
+        assert!(!s.take_remerge());
+        s.edit(&m, EditOp::Undo);
+        assert!(s.take_remerge());
+        // La mezcla relee el disco: se ve lo del agente y no queda nada sin guardar.
+        let m = s.merge(Arc::new(d.clone()), 0);
+        s.replace(Some(&d), &m);
+        assert_eq!(s.edits[&a].buf.lines()[9], "del agente");
+        assert!(s.unsaved().is_empty() && s.editing());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn no_se_edita_un_archivo_que_cambio_desde_el_diff() {
+        let dir = carpeta("desfasado", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let a = dir.join("a.rs");
+        let mut s = State::default();
+        s.rows(&d);
+        // El agente mete una línea arriba después de la consulta: las filas se correrían.
+        std::fs::write(&a, format!("nueva\n{}", lineas(20))).unwrap();
+        s.pick(&d, 4);
+        assert_eq!(s.try_edit(&d, None), Err(Refusal::Stale));
+        assert!(!s.editing() && s.edits.is_empty());
+        assert_eq!(refused(s.try_edit(&d, None)), Action::StaleEdit);
+        // Cambiar una línea que el diff enseña, también.
+        std::fs::write(&a, lineas(20).replace("l7\n", "otra\n")).unwrap();
+        assert_eq!(s.try_edit(&d, None), Err(Refusal::Stale));
+        // Un cambio fuera de lo que enseña no corre las filas: se edita.
+        std::fs::write(&a, lineas(20).replace("l15\n", "otra\n")).unwrap();
+        assert_eq!(s.try_edit(&d, None), Ok(()));
+        assert!(s.editing());
+        // Lo que no se puede editar sigue siendo `Cant`.
+        s.stop_edit();
+        s.pick(&d, 3);
+        assert_eq!(refused(s.try_edit(&d, None)), Action::CantEdit);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

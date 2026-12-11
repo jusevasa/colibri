@@ -83,6 +83,9 @@ pub struct T {
     pub diff_unsaved: &'static str,
     /// Aviso del pie cuando `e` (o el doble clic) cae en algo que no se puede editar.
     pub diff_cant_edit: &'static str,
+    /// Aviso del pie cuando `e` (o el doble clic) cae en un archivo que cambió en el disco
+    /// desde el diff que se ve: se espera al diff nuevo.
+    pub diff_edit_stale: &'static str,
     /// Aviso del pie cuando ⌘S (o «Guardar»/«Sobrescribir» de una pregunta) falla: «No se pudo guardar: <error>».
     pub diff_save_failed: fn(&str) -> String,
     /// Pie del panel de una pestaña cuyo shell terminó con cambios sin guardar.
@@ -322,6 +325,7 @@ pub const ES: T = T {
     diff_edit_keys: "←→↑↓ mover   ⌘Z deshacer   ⇧⌘Z rehacer   ⌘S guardar   esc dejar de editar",
     diff_unsaved: "● sin guardar",
     diff_cant_edit: "Esta línea no se puede editar",
+    diff_edit_stale: "El archivo cambió; espera a que se actualice",
     diff_save_failed: diff_save_failed_es,
     diff_shell_exited: "El shell terminó; guarda o descarta los cambios",
     diff_save_first: "Guarda el archivo antes de preparar",
@@ -399,6 +403,7 @@ pub const EN: T = T {
     diff_edit_keys: "←→↑↓ move   ⌘Z undo   ⇧⌘Z redo   ⌘S save   esc stop editing",
     diff_unsaved: "● unsaved",
     diff_cant_edit: "This line can't be edited",
+    diff_edit_stale: "The file changed; wait for it to refresh",
     diff_save_failed: diff_save_failed_en,
     diff_shell_exited: "The shell exited; save or discard your changes",
     diff_save_first: "Save the file before staging",
