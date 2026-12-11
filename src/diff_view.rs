@@ -60,7 +60,13 @@ pub struct State {
     rows: Vec<Row>,
     valid: bool,
     texts: HashMap<String, Vec<String>>,
+    /// Anclas de la línea elegida y de la vista que guardó `park` (la pestaña pasó al fondo):
+    /// el primer `replace` sin diff viejo las usa para recolocar la vista.
+    parked: Option<Anchors>,
 }
+
+/// Anclas (ruta, línea nueva) de la fila elegida y de la que fija la vista.
+type Anchors = (Option<(String, u32)>, Option<(String, u32)>);
 
 /// Primera línea nueva del bloque y la siguiente a su final (un bloque que solo borra
 /// tiene `new_len == 0` y `new_start` es la línea anterior al borrado).
@@ -206,6 +212,19 @@ impl State {
         }
     }
 
+    /// La pestaña pasa al fondo: suelta las filas y el texto leído de los tramos y guarda
+    /// las anclas de la línea elegida y de la vista, tomadas con `diff` (con el que se
+    /// construyeron las filas). Plegados, tramos abiertos y desplazamiento se quedan; al
+    /// volver, `replace(None, nuevo)` reconstruye y deja la vista donde estaba.
+    pub fn park(&mut self, diff: &Diff) {
+        let view = view_row(self.sel, self.offset, self.row_h, self.wheel);
+        self.rows(diff);
+        self.parked = Some((self.anchor_at(diff, self.sel), self.anchor_at(diff, view)));
+        self.rows = Vec::new();
+        self.texts = HashMap::new();
+        self.valid = false;
+    }
+
     /// Sustituye el diff que se ve (`old`, con el que se construyeron las filas) por `new`:
     /// la línea elegida sigue siendo la misma y lo que se estaba viendo no se mueve en
     /// pantalla aunque cambien filas por encima.
@@ -214,12 +233,16 @@ impl State {
         let view = view_row(old_sel, self.offset, self.row_h, self.wheel);
         // Las anclas se toman con el diff viejo y sus filas al día (un plegado reciente las
         // deja caducas).
-        let (sel_anchor, view_anchor) = match old {
-            Some(o) => {
+        // Sin diff viejo tras `park`, las que se guardaron al pasar al fondo.
+        let parked = self.parked.take();
+        let restoring = old.is_none() && parked.is_some();
+        let (sel_anchor, view_anchor) = match (old, parked) {
+            (Some(o), _) => {
                 self.rows(o);
                 (self.anchor_at(o, old_sel), self.anchor_at(o, view))
             }
-            None => (None, None),
+            (None, Some(p)) => p,
+            (None, None) => (None, None),
         };
         self.invalidate();
         let anchored = sel_anchor.is_some();
@@ -234,6 +257,10 @@ impl State {
         };
         if let Some(k) = new_view.filter(|_| self.row_h > 0.0) {
             self.pending_offset = Some(kept_offset(view, k, self.row_h, self.offset));
+        } else if restoring {
+            // La lista de la ventana es una para todas las pestañas: sin ancla, al menos el
+            // desplazamiento que tenía esta, no el de la que se vio antes.
+            self.pending_offset = Some(self.offset);
         }
     }
 
@@ -667,6 +694,11 @@ fn rows_ui(
         .ctx()
         .fonts_mut(|f| (f.row_height(font), f.glyph_width(font, '0')));
     let row_h = (row_h + 4.0).round();
+    // La lista es una por ventana (`id_salt`) y la comparten sus pestañas: una vista que aún
+    // no se dibujó empieza arriba, no donde dejó la lista otra pestaña.
+    if state.row_h == 0.0 && state.pending_offset.is_none() {
+        state.pending_offset = Some(0.0);
+    }
     state.row_h = row_h;
     let bold = FontId::new(font.size, FontFamily::Name("term-bold".into()));
     let total = state.rows(d).len();
@@ -1416,5 +1448,37 @@ mod tests {
         let mut s = State::default();
         assert_eq!(s.gap_text(&d, 0, 1), "");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn aparcar_suelta_lo_pesado_y_conserva_la_vista() {
+        let d = dos_archivos();
+        let mut s = State::default();
+        s.rows(&d);
+        // b.rs plegado y el tramo de antes del bloque 1 de a.rs (líneas 9..60) abierto.
+        s.sel = 6;
+        s.toggle(&d);
+        s.folded.insert("b.rs".into());
+        s.invalidate();
+        s.row_h = 20.0;
+        let k = s.find(&d, &("a.rs".to_string(), 62)).unwrap();
+        s.sel = k;
+        s.offset = 400.0;
+        assert_eq!(s.gap_text(&d, 0, 10), "");
+        assert!(!s.texts.is_empty());
+
+        s.park(&d);
+        assert!(s.rows.is_empty());
+        assert!(s.texts.is_empty());
+        assert!(s.folded.contains("b.rs"));
+        assert_eq!(s.opened.len(), 1);
+
+        // Al volver, con el mismo diff: la misma línea elegida, en el mismo sitio, y b.rs
+        // sigue plegado.
+        s.replace(None, &d);
+        assert_eq!(s.anchor(&d), Some(("a.rs".to_string(), 62)));
+        assert_eq!(s.sel, k);
+        assert_eq!(s.pending_offset, Some(400.0));
+        assert_eq!(*s.rows(&d).last().unwrap(), Row::File(1));
     }
 }
