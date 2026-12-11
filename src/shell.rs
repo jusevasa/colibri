@@ -181,6 +181,34 @@ fn reserve_due(presented_at: Option<Instant>, released: bool) -> Option<Instant>
         .map(|at| at + RESERVE_IDLE)
 }
 
+thread_local! {
+    /// El hilo de la interfaz está dentro de una pasada de egui (`run_ui`): lo que pida
+    /// repintar ahora lo pide la propia pasada (una animación, el segundo cuadro de
+    /// `request_repaint`), no un hilo de fondo ni una tecla.
+    static IN_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Corre `f` marcado como pasada de egui (`IN_PASS`).
+fn run_marked<T>(f: impl FnOnce() -> T) -> T {
+    IN_PASS.with(|p| p.set(true));
+    let out = f();
+    IN_PASS.with(|p| p.set(false));
+    out
+}
+
+/// Cuándo correr una pasada pedida para `when`. Lo que pide la propia pasada (`from_pass`)
+/// tras un cuadro idéntico al de pantalla (`Outcome::Unchanged`) no corre antes de `floor`
+/// (un refresco de la pantalla después): sin presentar no hay nada que espere al refresco, y
+/// una animación de egui que no cambia los píxeles (la barra de desplazamiento flotante que
+/// aparece sin verse al estrenar una `ScrollArea`) daba vueltas a la velocidad de la CPU.
+/// Lo que llega de fuera (salida de la terminal, el eco de una tecla) no espera.
+fn paced(when: Instant, from_pass: bool, floor: Option<Instant>) -> Instant {
+    match floor {
+        Some(floor) if from_pass => when.max(floor),
+        _ => when,
+    }
+}
+
 /// Eventos propios que llegan al bucle desde cualquier hilo.
 #[derive(Debug)]
 enum UserEvent {
@@ -190,6 +218,8 @@ enum UserEvent {
         when: Instant,
         /// Número de pasada en que se pidió, para descartar las peticiones ya servidas.
         cumulative_pass_nr: u64,
+        /// Lo pidió la propia pasada de egui (`IN_PASS`), no otro hilo.
+        from_pass: bool,
     },
     /// El pintor de esa ventana vuelve a tener un drawable libre tras saltarse un cuadro.
     Wake(WindowId),
@@ -343,6 +373,9 @@ struct Running {
     /// (`wake`) o pase esta hora. Sin esto, una ráfaga de repintados sin drawable libre
     /// daría vueltas sin freno: nada espera al refresco de la pantalla.
     waiting: Option<Instant>,
+    /// El último cuadro salió igual que el de pantalla (`Outcome::Unchanged`): lo que pida
+    /// la propia pasada no corre antes de esta hora, un refresco después (`paced`).
+    unchanged_floor: Option<Instant>,
     /// Hay un `UserEvent::Wake` en camino (para no encolar uno por cada aviso).
     wake_sent: Arc<AtomicBool>,
     /// Desde cuándo la ventana no se ve (para soltar los drawables al cabo de un rato).
@@ -461,6 +494,7 @@ impl<F: FnOnce() -> Box<dyn App>> Runner<F> {
                     win: id,
                     when: Instant::now() + info.delay,
                     cumulative_pass_nr: info.current_cumulative_pass_nr,
+                    from_pass: IN_PASS.with(std::cell::Cell::get),
                 });
             });
         }
@@ -511,6 +545,7 @@ impl<F: FnOnce() -> Box<dyn App>> Runner<F> {
                 hidden_since: None,
                 shrunk: false,
                 presented_at: None,
+                unchanged_floor: None,
                 reserve_released: false,
                 smooth_until: None,
                 smooth_ended: None,
@@ -810,13 +845,15 @@ impl Running {
             shapes,
             pixels_per_point,
             viewport_output,
-        } = self.ctx.run_ui(input, |ui| {
-            let t = Instant::now();
-            app.logic(win, ui.ctx());
-            debug::timing::add(&debug::timing::LOGIC, t.elapsed());
-            let t = Instant::now();
-            app.ui(win, ui);
-            debug::timing::add(&debug::timing::UI, t.elapsed());
+        } = run_marked(|| {
+            self.ctx.run_ui(input, |ui| {
+                let t = Instant::now();
+                app.logic(win, ui.ctx());
+                debug::timing::add(&debug::timing::LOGIC, t.elapsed());
+                let t = Instant::now();
+                app.ui(win, ui);
+                debug::timing::add(&debug::timing::UI, t.elapsed());
+            })
         });
         // Si un anillo de la capa ya no puede seguir en ella (algo lo tapa), en la pasada
         // siguiente lo pinta egui.
@@ -901,6 +938,8 @@ impl Running {
                 shot.complete(image.clone());
             }
         }
+        self.unchanged_floor = (painted.outcome == Outcome::Unchanged)
+            .then(|| Instant::now() + self.painter.refresh());
         match painted.outcome {
             Outcome::Presented => {
                 self.skipped = false;
@@ -1012,11 +1051,13 @@ impl<F: FnOnce() -> Box<dyn App>> ApplicationHandler<UserEvent> for Runner<F> {
                 win,
                 when,
                 cumulative_pass_nr,
+                from_pass,
             } => {
                 if let Some(run) = self.windows.get_mut(&win) {
                     // Una petición anterior a la última pasada ya está servida.
                     let current = run.ctx.cumulative_pass_nr_for(ViewportId::ROOT);
                     if current == cumulative_pass_nr || current == cumulative_pass_nr + 1 {
+                        let when = paced(when, from_pass, run.unchanged_floor);
                         let when = if run.hidden() {
                             when.max(Instant::now() + HIDDEN_REPAINT_INTERVAL)
                         } else {
@@ -1109,8 +1150,22 @@ impl<F: FnOnce() -> Box<dyn App>> ApplicationHandler<UserEvent> for Runner<F> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kept, RESERVE_IDLE, SMOOTH_HOLD, TRIM_AFTER, reserve_due, trim_due};
+    use super::{Kept, RESERVE_IDLE, SMOOTH_HOLD, TRIM_AFTER, paced, reserve_due, trim_due};
     use std::time::{Duration, Instant};
+
+    /// Tras un cuadro sin cambios, lo que pide la propia pasada (una animación de egui que no
+    /// cambia los píxeles) espera al refresco siguiente; lo de fuera (salida, el eco de una
+    /// tecla) y lo pedido para más tarde no se tocan.
+    #[test]
+    fn tras_un_cuadro_sin_cambios_la_pasada_no_se_repite_antes_del_refresco() {
+        let now = Instant::now();
+        let floor = now + Duration::from_millis(16);
+        assert_eq!(paced(now, true, Some(floor)), floor);
+        assert_eq!(paced(now, false, Some(floor)), now);
+        assert_eq!(paced(now, true, None), now);
+        let later = now + Duration::from_millis(250);
+        assert_eq!(paced(later, true, Some(floor)), later);
+    }
 
     /// Con un agente trabajando hay pasadas de solo `logic()` entre las de interfaz (sin
     /// drawable libre, refresco de 250 ms). Su salida no puede devolver la flecha ni apagar la
