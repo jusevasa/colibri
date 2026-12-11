@@ -1478,23 +1478,10 @@ impl App {
     /// ⌘E: el teclado pasa de la terminal al panel de cambios o al revés (ampliado, el panel
     /// vuelve a su hueco al dejarlo, como con Esc). Cerrado, lo abre con el teclado.
     fn focus_diff(&mut self) {
-        let ctx = self.w.ctx.clone();
-        if !self.diff_open() {
-            self.set_diff(true);
-        } else if let Some(st) = self.diff_state() {
-            st.toggle_focus();
+        self.diff_follow();
+        if let Some(id) = self.active_id() {
+            diff_view::hand_off(&mut self.diff_tabs, id, &self.w.ctx);
         }
-        let panel = self.diff_ref().is_some_and(|st| st.focus);
-        // El foco de egui lo tiene la terminal: sin quitárselo, el panel no toma las teclas
-        // (`diff_free`). Al volver, la terminal lo pide sola (`view::show_grid`).
-        ctx.memory_mut(|m| {
-            if panel {
-                m.request_focus(diff_view::keys_id());
-            } else {
-                m.surrender_focus(diff_view::keys_id());
-            }
-        });
-        ctx.request_repaint();
     }
 
     /// Antes de cerrar el panel, una pestaña o la ventana, o de salir, con las pestañas `ids`:

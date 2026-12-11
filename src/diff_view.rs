@@ -1123,6 +1123,7 @@ impl State {
     /// Suelta filas y texto leído de los tramos (lo pesado), sin tocar las anclas guardadas.
     pub fn shed(&mut self) {
         self.clear_mark();
+        self.drag = None;
         self.close_comment(true);
         self.rows = Vec::new();
         self.texts = HashMap::new();
@@ -1163,6 +1164,11 @@ impl State {
         // El otro extremo de la selección, anclado igual (preparar un bloque trae un diff
         // nuevo y la selección sigue ahí para quitarlo con otra `s`).
         let visual = std::mem::take(&mut self.visual);
+        // La fila donde empezó un arrastre en curso, anclada igual (si no, saltaría).
+        let drag_anchor = match (old, self.drag.take()) {
+            (Some(o), Some(k)) => self.anchor_at(o, k),
+            _ => None,
+        };
         let mark_anchor = match (old, self.mark.take()) {
             (Some(o), Some(m)) => self.anchor_at(o, m),
             _ => None,
@@ -1180,6 +1186,7 @@ impl State {
             self.mark = Some(m);
             self.visual = visual;
         }
+        self.drag = drag_anchor.and_then(|a| self.find(new, &a));
         let new_view = if view == old_sel {
             anchored.then_some(self.sel)
         } else {
@@ -1342,7 +1349,7 @@ impl State {
 
     /// Hay una selección de varias filas en marcha (con `V`, ⇧↑↓ o arrastrando).
     pub fn has_selection(&self) -> bool {
-        self.mark.is_some()
+        self.mark.is_some_and(|m| m != self.sel)
     }
 
     /// `V`: empieza una selección de líneas enteras en la fila elegida.
@@ -1370,6 +1377,16 @@ impl State {
         }
     }
 
+    /// ⇧clic en la fila `k` fuera de la edición: amplía la selección desde la elegida. Devuelve
+    /// si lo hizo (editando, el clic es del cursor).
+    pub fn shift_click(&mut self, diff: &Diff, k: usize) -> bool {
+        if self.editing() {
+            return false;
+        }
+        self.extend_to(diff, k);
+        true
+    }
+
     /// ⇧clic en la fila `k`: amplía la selección desde la fila elegida hasta ella.
     pub fn extend_to(&mut self, diff: &Diff, k: usize) {
         self.extend(diff, k as isize - self.sel as isize);
@@ -1387,9 +1404,10 @@ impl State {
     /// Esc: primero quita la selección; sin ella, devuelve el teclado a la terminal (y,
     /// ampliado, vuelve a su hueco).
     pub fn escape(&mut self) {
-        if self.mark.is_some() {
-            self.clear_mark();
-        } else {
+        // Una de una sola fila no se ve: no se gasta el Esc en ella.
+        let shown = self.has_selection();
+        self.clear_mark();
+        if !shown {
             self.focus = false;
             self.full = false;
         }
@@ -1412,7 +1430,7 @@ impl State {
         let picked: Vec<Row> = self.rows(diff).get(a..=b)?.to_vec();
         let lines: Vec<String> = picked
             .into_iter()
-            .filter_map(|r| self.row_text(diff, r))
+            .filter_map(|r| self.full_text(diff, r))
             .collect();
         // Como en vim: la elegida pasa a ser la primera de la selección.
         if self.mark.is_some() {
@@ -1420,6 +1438,31 @@ impl State {
             self.sel = a;
         }
         (!lines.is_empty()).then(|| (lines.join("\n"), lines.len()))
+    }
+
+    /// Como `row_text`, pero entera: una línea de más de `MAX_LINE_CHARS` se ve cortada con
+    /// «…» (`diff::cut`); se toma del disco (lado nuevo) o de HEAD (una quitada), si empieza
+    /// por lo que se ve. Si no se puede leer, lo que se ve.
+    fn full_text(&mut self, diff: &Diff, row: Row) -> Option<String> {
+        let text = self.row_text(diff, row)?;
+        let Row::Line { file, hunk, line } = row else {
+            return Some(text);
+        };
+        let Some(seen) = text
+            .strip_suffix('\u{2026}')
+            .filter(|s| s.chars().count() == diff::MAX_LINE_CHARS)
+        else {
+            return Some(text);
+        };
+        let l = &diff.files[file].hunks[hunk].lines[line];
+        let whole = match (l.new, l.old) {
+            (Some(n), _) if self.buf_line(diff, row).is_none() => {
+                Some(self.gap_text(diff, file, n))
+            }
+            (None, Some(o)) => diff::head_line(&diff.root, &diff.files[file].path, o),
+            _ => None,
+        };
+        Some(whole.filter(|w| w.starts_with(seen)).unwrap_or(text))
     }
 
     /// Texto de la línea del cursor de edición, para ⌘C/⌘X sin nada elegido.
@@ -1637,6 +1680,33 @@ fn unsaved_in(tabs: &HashMap<u64, State>, ids: &[u64]) -> Vec<(u64, String)> {
 
 /// La pestaña `id`, cuyo shell terminó, se queda abierta: su panel tiene cambios sin guardar
 /// (cerrarla pregunta, y en cuanto no quede nada sin guardar se cierra sola).
+/// ⌘E en la pestaña `id`: sin panel, lo abre con el teclado; con él, el teclado pasa de la
+/// terminal al panel o al revés (`State::toggle_focus`). Al dárselo al panel le da también el
+/// foco de egui, que tenía la terminal: sin quitárselo, el panel no toma las teclas
+/// (`diff_free`); al volver, la terminal lo pide sola (`view::show_grid`). Devuelve si el
+/// panel se queda con el teclado.
+pub fn hand_off(tabs: &mut HashMap<u64, State>, id: u64, ctx: &egui::Context) -> bool {
+    let panel = match tabs.get_mut(&id) {
+        Some(st) => {
+            st.toggle_focus();
+            st.focus
+        }
+        None => {
+            tabs.entry(id).or_default().focus = true;
+            true
+        }
+    };
+    ctx.memory_mut(|m| {
+        if panel {
+            m.request_focus(keys_id());
+        } else {
+            m.surrender_focus(keys_id());
+        }
+    });
+    ctx.request_repaint();
+    panel
+}
+
 pub fn keeps_tab(tabs: &HashMap<u64, State>, id: u64) -> bool {
     tabs.get(&id).is_some_and(State::has_unsaved)
 }
@@ -1952,6 +2022,7 @@ fn edit_keys(ui: &egui::Ui, state: &mut State, d: &Diff) -> Action {
                 let cut = matches!(ev, egui::Event::Cut);
                 line.and_then(|l| {
                     crate::clip::copy(ui.ctx(), format!("{l}\n"));
+                    action = Action::Copied(1);
                     cut.then_some(EditOp::CutLine)
                 })
             }
@@ -2293,6 +2364,18 @@ fn rows_ui(
         }
         offset = Some(o);
     }
+    // Arrastrando una selección con el puntero por encima o por debajo de la lista: se
+    // desplaza hacia ese lado (más deprisa cuanto más lejos) y pide la pasada siguiente solo
+    // mientras dure; en reposo no pide nada.
+    let held = state.drag.is_some() && ui.input(|i| i.pointer.primary_down());
+    if held && let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+        let dt = ui.input(|i| i.stable_dt).min(0.05);
+        let dy = drag_scroll(body, p, dt);
+        if dy != 0.0 {
+            offset = Some(offset.unwrap_or(state.offset) + dy);
+            ui.ctx().request_repaint();
+        }
+    }
     if let Some(o) = offset {
         area = area.vertical_scroll_offset(o.max(0.0));
     }
@@ -2311,6 +2394,10 @@ fn rows_ui(
     // Arrastre: fila donde empezó en esta pasada y fila bajo el puntero.
     let mut drag_from = None;
     let mut under = None;
+    // Primera y última fila dibujadas, con su borde de arriba y de abajo: con el puntero por
+    // encima o por debajo de ellas (fuera de la lista o tras la última fila), el arrastre
+    // llega hasta ellas.
+    let mut seen: Option<((usize, f32), (usize, f32))> = None;
     let pointer = ui.input(|i| i.pointer.latest_pos());
     let shift = ui.input(|i| i.modifiers.shift);
     // Fila del cursor de edición y cuánto se desplazó su texto (para los clics en ella).
@@ -2364,6 +2451,10 @@ fn rows_ui(
                 if pointer.is_some_and(|p| rect.y_range().contains(p.y)) {
                     under = Some(k);
                 }
+                seen = Some(match seen {
+                    None => ((k, rect.top()), (k, rect.bottom())),
+                    Some((first, _)) => (first, (k, rect.bottom())),
+                });
                 // Columna del texto bajo el puntero (para el cursor de edición).
                 let x = resp
                     .interact_pointer_pos()
@@ -2421,6 +2512,13 @@ fn rows_ui(
     {
         state.drag = Some(k);
     }
+    if let (None, Some(p), Some(((first, top), (last, bottom)))) = (under, pointer, seen) {
+        if p.y < top {
+            under = Some(first);
+        } else if p.y > bottom {
+            under = Some(last);
+        }
+    }
     if let Some(from) = state.drag {
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(to) = under {
@@ -2437,9 +2535,8 @@ fn rows_ui(
     // ⇧clic fuera de la edición: amplía la selección hasta esa fila.
     if let Some((k, _)) = clicked
         && shift
-        && !state.editing()
+        && state.shift_click(d, k)
     {
-        state.extend_to(d, k);
         state.wheel = false;
         ui.ctx().request_repaint();
         clicked = None;
@@ -2472,6 +2569,22 @@ fn rows_ui(
         ui.ctx().request_repaint();
     }
     result
+}
+
+/// Cuánto desplazar la lista en una pasada de `dt` s mientras se arrastra una selección con
+/// el puntero en `p`: hacia arriba (negativo) por encima de `body`, hacia abajo por debajo,
+/// más deprisa cuanto más lejos y como mucho 40 puntos; dentro, nada.
+fn drag_scroll(body: Rect, p: Pos2, dt: f32) -> f32 {
+    let past = if p.y < body.top() {
+        p.y - body.top()
+    } else if p.y > body.bottom() {
+        p.y - body.bottom()
+    } else {
+        return 0.0;
+    };
+    // 12 puntos/s por punto de distancia, al menos 120 puntos/s.
+    let speed = (past.abs() * 12.0).max(120.0);
+    (speed * dt).min(40.0).copysign(past)
 }
 
 /// Cómo se cerró el campo de comentario.
@@ -4762,7 +4875,6 @@ mod tests {
         assert_eq!(s.selection(), (2, 2));
         // V la empieza en la fila elegida; j y k la amplían sin salir del archivo.
         s.visual();
-        assert!(s.has_selection());
         s.jk(&d, 2);
         assert_eq!(s.selection(), (2, 4));
         s.jk(&d, 10);
@@ -4928,6 +5040,7 @@ mod tests {
         // Esc con selección la quita y el panel sigue con el teclado.
         s.focus = true;
         s.visual();
+        s.jk(&d, 1);
         let _ = pasada(vec![tecla(Key::Escape, Modifiers::NONE)], |ui| {
             keys(ui, &mut s, Some(&d))
         });
@@ -4961,11 +5074,13 @@ mod tests {
         s.rows(&d);
         s.pick(&d, 4);
         assert!(s.start_edit(&d, Some(1)));
-        let (_, left, cmds) = pasada(vec![egui::Event::Copy], |ui| edit_keys(ui, &mut s, &d));
+        let (a, left, cmds) = pasada(vec![egui::Event::Copy], |ui| edit_keys(ui, &mut s, &d));
         assert!(left.is_empty());
+        assert_eq!(a, Action::Copied(1));
         assert_eq!(copiado(&cmds), Some("l6\n"));
         assert!(!s.has_unsaved());
-        let (_, left, cmds) = pasada(vec![egui::Event::Cut], |ui| edit_keys(ui, &mut s, &d));
+        let (a, left, cmds) = pasada(vec![egui::Event::Cut], |ui| edit_keys(ui, &mut s, &d));
+        assert_eq!(a, Action::Copied(1));
         assert!(left.is_empty());
         assert_eq!(copiado(&cmds), Some("l6\n"));
         assert!(s.has_unsaved());
@@ -4986,5 +5101,129 @@ mod tests {
         assert!(left.is_empty());
         assert_eq!(a, Action::NoText);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn y_copia_la_linea_entera_aunque_se_vea_cortada() {
+        let largo = "é".repeat(diff::MAX_LINE_CHARS + 300);
+        let mut texto = lineas(20);
+        texto = texto.replace("l6\n", &format!("{largo}\n"));
+        let dir = carpeta("larga", &[("a.rs", &texto)]);
+        let mut b = bloque(5);
+        b.lines[2].text = diff::cut(&largo);
+        let d = en(&dir, vec![file("a.rs", vec![b])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert_eq!(s.yank(&d), Some((largo.clone(), 1)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn una_seleccion_de_una_fila_no_cuenta() {
+        let d = para_copiar();
+        let mut s = State {
+            focus: true,
+            ..Default::default()
+        };
+        s.rows(&d);
+        s.pick(&d, 2);
+        s.visual();
+        assert!(!s.has_selection());
+        // Esc no se gasta en quitar algo que no se ve: vuelve a la terminal.
+        s.escape();
+        assert!(!s.focus);
+    }
+
+    #[test]
+    fn mayus_clic_amplia_desde_la_elegida() {
+        let d = para_copiar();
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 2);
+        s.shift_click(&d, 5);
+        assert_eq!(s.selection(), (2, 5));
+        // Otro ⇧clic mueve el extremo, no el ancla.
+        s.shift_click(&d, 3);
+        assert_eq!(s.selection(), (2, 3));
+        // Editando no elige nada.
+        let dir = carpeta("mayus", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, None));
+        s.shift_click(&d, 6);
+        assert!(!s.has_selection());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn el_arrastre_se_reancla_con_un_diff_nuevo() {
+        let d = para_copiar();
+        let mut s = State::default();
+        s.rows(&d);
+        s.drag = Some(5);
+        // Llega un diff con un archivo delante: las filas de a.rs bajan.
+        let nuevo = diff(vec![
+            file("0.rs", vec![bloque(5)]),
+            file("a.rs", vec![bloque(5)]),
+            file("b.rs", vec![bloque(5)]),
+        ]);
+        s.replace(Some(&d), &nuevo);
+        let k = s.drag.expect("sigue el arrastre");
+        assert_eq!(
+            s.rows(&nuevo)[k],
+            Row::Line {
+                file: 1,
+                hunk: 0,
+                line: 3
+            }
+        );
+        // Al pasar la pestaña al fondo se olvida.
+        s.park(&nuevo);
+        assert_eq!(s.drag, None);
+        s.drag = Some(1);
+        s.shed();
+        assert_eq!(s.drag, None);
+    }
+
+    #[test]
+    fn arrastrar_fuera_de_la_lista_desplaza() {
+        // Por encima o por debajo de la lista, la desplaza hacia ese lado; dentro, nada.
+        let body = Rect::from_min_max(Pos2::new(0.0, 100.0), Pos2::new(300.0, 400.0));
+        assert!(drag_scroll(body, Pos2::new(10.0, 90.0), 0.016) < 0.0);
+        assert!(drag_scroll(body, Pos2::new(10.0, 420.0), 0.016) > 0.0);
+        assert_eq!(drag_scroll(body, Pos2::new(10.0, 200.0), 0.016), 0.0);
+        // Cuanto más lejos, más deprisa (con tope).
+        let cerca = drag_scroll(body, Pos2::new(10.0, 410.0), 0.016);
+        let lejos = drag_scroll(body, Pos2::new(10.0, 600.0), 0.016);
+        assert!(lejos > cerca);
+        assert!(drag_scroll(body, Pos2::new(10.0, 5000.0), 0.016) <= 40.0);
+    }
+
+    #[test]
+    fn cmd_e_abre_y_pasa_el_teclado_de_un_lado_a_otro() {
+        let ctx = egui::Context::default();
+        // Lo que pide `hand_off` vale para la pasada siguiente (en ella el panel usa
+        // `keys_id`; aquí no hay pasada que lo use y egui lo soltaría al acabarla).
+        let enfocado = |ctx: &egui::Context| ctx.memory(|m| m.focused());
+        let mut full = ctx.run_ui(egui::RawInput::default(), |_| {});
+        full.textures_delta.clear();
+        let mut tabs: HashMap<u64, State> = HashMap::new();
+        // Como en la app, después de alguna pasada.
+        assert_eq!(enfocado(&ctx), None);
+        // Cerrado: lo abre con el teclado (y el foco de egui, que tenía la terminal).
+        assert!(hand_off(&mut tabs, 7, &ctx));
+        assert!(tabs[&7].focus);
+        assert_eq!(enfocado(&ctx), Some(keys_id()));
+        // Abierto y con el teclado: vuelve a la terminal; ampliado, a su hueco.
+        tabs.get_mut(&7).unwrap().full = true;
+        assert!(!hand_off(&mut tabs, 7, &ctx));
+        assert!(!tabs[&7].focus && !tabs[&7].full);
+        assert_eq!(enfocado(&ctx), None);
+        // Abierto sin el teclado: se lo da, sin cerrarlo.
+        assert!(hand_off(&mut tabs, 7, &ctx));
+        assert!(tabs.contains_key(&7) && tabs[&7].focus);
     }
 }

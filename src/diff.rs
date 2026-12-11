@@ -365,6 +365,15 @@ fn finish(mut f: File, bytes: u64, out: &mut Vec<File>) {
     out.push(f);
 }
 
+/// La línea `n` (desde 1) de `path` tal como está en HEAD, entera: para copiar una línea
+/// quitada que el diff enseña cortada (`cut`). Solo se pide al copiar una así.
+pub fn head_line(root: &Path, path: &str, n: u32) -> Option<String> {
+    let out = git(root, &["show", &format!("HEAD:{path}")])?;
+    let text = String::from_utf8_lossy(&out);
+    let line = text.lines().nth((n as usize).checked_sub(1)?)?;
+    Some(line.trim_end_matches('\r').to_string())
+}
+
 /// El texto de una línea, cortado a `MAX_LINE_CHARS` caracteres con «…» al final.
 pub fn cut(s: &str) -> String {
     match s.char_indices().nth(MAX_LINE_CHARS) {
@@ -1844,6 +1853,20 @@ index 1111111..2222222 100644
         let f = &d.files[0];
         assert!(f.added < BIG_LINES);
         assert!(f.big && f.heavy);
+    }
+
+    #[test]
+    fn linea_de_head_entera() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        let largo = "é".repeat(MAX_LINE_CHARS + 500);
+        std::fs::write(dir.join("a.txt"), format!("x\n{largo}\n")).unwrap();
+        commit_all(&dir);
+        std::fs::write(dir.join("a.txt"), "otro\n").unwrap();
+        assert_eq!(head_line(&dir, "a.txt", 2).as_deref(), Some(largo.as_str()));
+        assert_eq!(head_line(&dir, "a.txt", 1).as_deref(), Some("x"));
+        assert_eq!(head_line(&dir, "a.txt", 3), None);
+        assert_eq!(head_line(&dir, "no.txt", 1), None);
     }
 
     #[test]
