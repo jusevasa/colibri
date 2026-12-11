@@ -1,9 +1,13 @@
 //! Modelo de la vista del panel de revisión: aplana un `Diff` en filas de alto fijo
 //! (cabeceras, tramos sin cambios, líneas), con plegado, tramos desplegables, navegación
-//! y un ancla que sobrevive a un diff nuevo. Aquí no se dibuja nada.
+//! y un ancla que sobrevive a un diff nuevo; y `show`, que lo dibuja.
 
-use crate::diff::{Diff, File, Hunk, Kind, Status};
+use crate::config::Palette;
+use crate::diff::{Diff, File, Hunk, Kind, Loaded, Status};
+use crate::i18n;
+use egui::{Align2, Color32, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Row {
@@ -38,6 +42,11 @@ pub struct State {
     pub sel: usize,
     pub focus: bool,
     pub full: bool,
+    /// La próxima pasada desplaza la lista para que se vea `sel` (tras moverla con el teclado
+    /// o desde el guion).
+    pub follow: bool,
+    /// Desplazamiento de la lista en la última pasada.
+    offset: f32,
     rows: Vec<Row>,
     valid: bool,
     texts: HashMap<String, Vec<String>>,
@@ -287,6 +296,448 @@ impl State {
             .and_then(|i| lines.get(i))
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+/// Lo que pide el panel a la ventana tras dibujarse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    None,
+    Close,
+    ToggleFull,
+}
+
+const HEAD_H: f32 = 40.0;
+const FOOT_H: f32 = 26.0;
+
+/// Una línea de texto recortada con «…» al final si no cabe en `max_w`.
+fn clipped(
+    ui: &egui::Ui,
+    text: String,
+    font: &FontId,
+    color: Color32,
+    max_w: f32,
+) -> Arc<egui::Galley> {
+    let mut job =
+        egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(font.clone(), color));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(1.0));
+    ui.ctx().fonts_mut(|f| f.layout_job(job))
+}
+
+/// Teclas del panel con el foco: las consume para que no lleguen a la terminal.
+fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) {
+    let none = Modifiers::NONE;
+    let cmd = Modifiers::COMMAND;
+    let (file_up, file_down, up, down, next, prev, enter, esc) = ui.input_mut(|i| {
+        // Primero con ⌘: `consume_key` sin modificadores no las tomaría, pero así es claro.
+        let file_up = i.consume_key(cmd, Key::ArrowUp);
+        let file_down = i.consume_key(cmd, Key::ArrowDown);
+        (
+            file_up,
+            file_down,
+            i.count_and_consume_key(none, Key::ArrowUp),
+            i.count_and_consume_key(none, Key::ArrowDown),
+            i.count_and_consume_key(none, Key::N),
+            i.count_and_consume_key(none, Key::P),
+            i.consume_key(none, Key::Enter),
+            i.consume_key(none, Key::Escape),
+        )
+    });
+    if esc {
+        state.focus = false;
+    }
+    let Some(d) = diff else {
+        return;
+    };
+    let before = state.sel;
+    if file_up {
+        state.next_file(d, false);
+    }
+    if file_down {
+        state.next_file(d, true);
+    }
+    if up + down > 0 {
+        state.step(d, down as isize - up as isize);
+    }
+    for _ in 0..next {
+        state.next_change(d, true);
+    }
+    for _ in 0..prev {
+        state.next_change(d, false);
+    }
+    if enter {
+        state.toggle(d);
+    }
+    if state.sel != before || enter {
+        state.follow = true;
+    }
+}
+
+/// El panel de revisión: cabecera, lista de filas y pie con las teclas.
+pub fn show(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    state: &mut State,
+    loaded: &Loaded,
+    branch: Option<&str>,
+    font: &FontId,
+) -> Action {
+    let t = &i18n::t().chrome;
+    let full = ui.max_rect();
+    // El panel mide lo que ocupa su contenido: sin esto, un cuadro sin filas («Calculando…»)
+    // lo dejaría en su mínimo y ese ancho se guardaría.
+    ui.expand_to_include_rect(full);
+    // Un clic en cualquier parte del panel le da el teclado.
+    if ui.input(|i| i.pointer.primary_pressed()) && ui.rect_contains_pointer(full) {
+        state.focus = true;
+    }
+    let diff = match loaded {
+        Loaded::Ready(d) => Some(d.as_ref()),
+        _ => None,
+    };
+    if state.focus {
+        keys(ui, state, diff);
+    }
+    let head = Rect::from_min_size(full.min, Vec2::new(full.width(), HEAD_H));
+    let foot = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - FOOT_H), full.max);
+    let body = Rect::from_min_max(head.left_bottom(), foot.right_top());
+    let action = header(ui, pal, head, diff, branch);
+
+    // Pie con las teclas.
+    let p = ui.painter();
+    p.line_segment(
+        [foot.left_top(), foot.right_top()],
+        Stroke::new(1.0, pal.border),
+    );
+    let keys_g = clipped(
+        ui,
+        t.diff_keys.to_string(),
+        &FontId::proportional(11.0),
+        pal.muted,
+        foot.width() - 28.0,
+    );
+    ui.painter().galley(
+        Pos2::new(foot.left() + 14.0, foot.center().y - keys_g.size().y / 2.0),
+        keys_g,
+        pal.muted,
+    );
+
+    let message = match loaded {
+        Loaded::Pending => Some(t.diff_loading),
+        Loaded::NotRepo => Some(t.diff_not_repo),
+        Loaded::Ready(d) if d.files.is_empty() => Some(t.diff_clean),
+        Loaded::Ready(_) => None,
+    };
+    if let Some(text) = message {
+        ui.painter().text(
+            body.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(13.0),
+            pal.muted,
+        );
+        return action;
+    }
+    let Some(d) = diff else {
+        return action;
+    };
+    rows_ui(ui, pal, state, d, font, body);
+    action
+}
+
+/// Cabecera: rama, carpeta, totales y los botones de ampliar y cerrar.
+fn header(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    rect: Rect,
+    diff: Option<&Diff>,
+    branch: Option<&str>,
+) -> Action {
+    let t = &i18n::t().chrome;
+    let mut action = Action::None;
+    let cy = rect.center().y;
+    let close = Rect::from_center_size(Pos2::new(rect.right() - 20.0, cy), Vec2::splat(24.0));
+    let expand = Rect::from_center_size(Pos2::new(rect.right() - 48.0, cy), Vec2::splat(24.0));
+    let id = ui.scope_id();
+    if crate::icon_button(
+        ui,
+        pal,
+        close,
+        id.with("diff-close"),
+        crate::Icon::Close,
+        t.diff_close,
+    )
+    .0
+    {
+        action = Action::Close;
+    }
+    if crate::icon_button(
+        ui,
+        pal,
+        expand,
+        id.with("diff-full"),
+        crate::Icon::Expand,
+        t.diff_full,
+    )
+    .0
+    {
+        action = Action::ToggleFull;
+    }
+    let p = ui.painter();
+    let mut x = rect.left() + 14.0;
+    let name_font = FontId::proportional(13.0);
+    let small = FontId::proportional(12.0);
+    if let Some(b) = branch {
+        crate::branch_icon(p, Pos2::new(x + 5.0, cy), pal.done);
+        x += 16.0;
+        let g = clipped(ui, b.to_string(), &name_font, pal.done, 160.0);
+        let w = g.size().x;
+        ui.painter()
+            .galley(Pos2::new(x, cy - g.size().y / 2.0), g, pal.done);
+        x += w + 12.0;
+    }
+    // Totales, de derecha a izquierda desde los botones.
+    let mut right = expand.left() - 10.0;
+    if let Some(d) = diff.filter(|d| !d.files.is_empty()) {
+        let (files, added, removed) = d.totals();
+        let segs = [
+            (format!("\u{2212}{removed}"), pal.ansi[1]),
+            (format!("+{added}"), pal.done),
+            ((t.diff_files)(files), pal.muted),
+        ];
+        for (text, color) in segs {
+            let r = ui.painter().text(
+                Pos2::new(right, cy),
+                Align2::RIGHT_CENTER,
+                text,
+                small.clone(),
+                color,
+            );
+            right = r.left() - 6.0;
+        }
+    }
+    if let Some(d) = diff {
+        let path = crate::proc::pretty_path(&d.root);
+        let g = crate::elided(ui.ctx(), &path, &small, pal.muted, right - 6.0 - x);
+        ui.painter()
+            .galley(Pos2::new(x, cy - g.size().y / 2.0), g, pal.muted);
+    }
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, pal.border),
+    );
+    action
+}
+
+/// La lista de filas, con solo las visibles dibujadas.
+fn rows_ui(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    state: &mut State,
+    d: &Diff,
+    font: &FontId,
+    body: Rect,
+) {
+    let t = &i18n::t().chrome;
+    let (row_h, cw) = ui
+        .ctx()
+        .fonts_mut(|f| (f.row_height(font), f.glyph_width(font, '0')));
+    let row_h = (row_h + 4.0).round();
+    let bold = FontId::new(font.size, FontFamily::Name("term-bold".into()));
+    let total = state.rows(d).len();
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt("diff-rows")
+        .auto_shrink([false, false]);
+    if std::mem::take(&mut state.follow) {
+        // Lo justo para que la fila elegida quede dentro.
+        let top = state.sel as f32 * row_h;
+        let view = body.height();
+        let mut offset = state.offset;
+        if top < offset {
+            offset = top;
+        } else if top + row_h > offset + view {
+            offset = top + row_h - view;
+        }
+        area = area.vertical_scroll_offset(offset.max(0.0));
+    }
+    let mut clicked = None;
+    let out = ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        area.show_rows(ui, row_h, total, |ui, range| {
+            let first = range.start;
+            let visible: Vec<Row> = state.rows(d)[range].to_vec();
+            for (j, row) in visible.into_iter().enumerate() {
+                let k = first + j;
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                if resp.clicked() {
+                    clicked = Some(k);
+                }
+                let selected = k == state.sel && state.focus;
+                draw_row(ui, pal, state, d, row, rect, selected, font, &bold, cw, t);
+            }
+        })
+    });
+    state.offset = out.inner.state.clamped_offset().y;
+    if let Some(k) = clicked {
+        state.sel = k;
+        if let Some(&row) = state.rows(d).get(k)
+            && matches!(row, Row::File(_) | Row::Gap { .. } | Row::Big(_))
+        {
+            state.toggle(d);
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row(
+    ui: &egui::Ui,
+    pal: &Palette,
+    state: &mut State,
+    d: &Diff,
+    row: Row,
+    rect: Rect,
+    selected: bool,
+    font: &FontId,
+    bold: &FontId,
+    cw: f32,
+    t: &i18n::chrome::T,
+) {
+    let p = ui.painter();
+    let cy = rect.center().y;
+    let x0 = rect.left() + 10.0;
+    // Columnas de las líneas: número (5 cifras), signo y texto.
+    let num_r = x0 + 5.0 * cw;
+    let sign_x = num_r + cw;
+    let text_x = sign_x + 2.0 * cw;
+    let text_w = rect.right() - 8.0 - text_x;
+    let line = |num: Option<u32>, sign: &str, text: &str, color: Option<Color32>| {
+        if let Some(c) = color {
+            p.rect_filled(rect, 0.0, c.gamma_multiply(0.12));
+        }
+        if selected {
+            p.rect_filled(rect, 0.0, pal.selection);
+        }
+        if let Some(c) = color {
+            let bar = Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height()));
+            p.rect_filled(bar, 0.0, c);
+        }
+        if let Some(n) = num {
+            p.text(
+                Pos2::new(num_r, cy),
+                Align2::RIGHT_CENTER,
+                n.to_string(),
+                font.clone(),
+                pal.muted,
+            );
+        }
+        if let Some(c) = color {
+            p.text(
+                Pos2::new(sign_x, cy),
+                Align2::LEFT_CENTER,
+                sign,
+                font.clone(),
+                c,
+            );
+        }
+        let g = clipped(ui, text.replace('\t', "    "), font, pal.fg, text_w);
+        p.galley(Pos2::new(text_x, cy - g.size().y / 2.0), g, pal.fg);
+    };
+    match row {
+        Row::File(i) => {
+            let f = &d.files[i];
+            p.rect_filled(rect, 0.0, pal.fg.gamma_multiply(0.04));
+            if selected {
+                p.rect_filled(rect, 0.0, pal.selection);
+            }
+            let folded = state.folded.contains(&f.path);
+            p.text(
+                Pos2::new(x0 + 5.0, cy),
+                Align2::CENTER_CENTER,
+                if folded { "\u{203a}" } else { "\u{2304}" },
+                FontId::proportional(13.0),
+                pal.muted,
+            );
+            // Lo de la derecha primero: la ruta se recorta para dejarle sitio.
+            let mut tail: Vec<(String, Color32)> = Vec::new();
+            if f.binary {
+                tail.push((t.diff_binary.to_string(), pal.muted));
+            } else {
+                tail.push((format!("+{}", f.added), pal.done));
+                tail.push((format!("\u{2212}{}", f.removed), pal.ansi[1]));
+            }
+            let galleys: Vec<_> = tail
+                .into_iter()
+                .map(|(text, c)| {
+                    ui.ctx()
+                        .fonts_mut(|fo| fo.layout_no_wrap(text, font.clone(), c))
+                })
+                .collect();
+            let tail_w: f32 = galleys.iter().map(|g| g.size().x + 8.0).sum();
+            let name = match &f.status {
+                Status::Renamed { from } => format!("{from} \u{2192} {}", f.path),
+                _ => f.path.clone(),
+            };
+            let name_x = x0 + 16.0;
+            let g = crate::elided(
+                ui.ctx(),
+                &name,
+                bold,
+                pal.fg,
+                rect.right() - 10.0 - tail_w - name_x,
+            );
+            let mut x = name_x + g.size().x + 10.0;
+            p.galley(Pos2::new(name_x, cy - g.size().y / 2.0), g, pal.fg);
+            for g in galleys {
+                let w = g.size().x;
+                p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, pal.fg);
+                x += w + 8.0;
+            }
+        }
+        Row::Line {
+            file,
+            hunk,
+            line: k,
+        } => {
+            let l = &d.files[file].hunks[hunk].lines[k];
+            let (sign, color) = match l.kind {
+                Kind::Added => ("+", Some(pal.done)),
+                Kind::Removed => ("\u{2212}", Some(pal.ansi[1])),
+                Kind::Context => ("", None),
+            };
+            line(l.new, sign, &l.text, color);
+        }
+        Row::Shown { file, new } => {
+            let text = state.gap_text(d, file, new);
+            line(Some(new), "", &text, None);
+        }
+        Row::Gap { file, hunk, lines } => {
+            if selected {
+                p.rect_filled(rect, 0.0, pal.selection);
+            }
+            let ctx_text = &d.files[file].hunks[hunk].context;
+            let text = format!("\u{21d5}  {}   {ctx_text}", (t.diff_unchanged)(lines));
+            let g = clipped(ui, text, font, pal.muted, rect.right() - 8.0 - sign_x);
+            p.galley(Pos2::new(sign_x, cy - g.size().y / 2.0), g, pal.muted);
+        }
+        Row::Big(_) | Row::Binary(_) => {
+            if selected {
+                p.rect_filled(rect, 0.0, pal.selection);
+            }
+            let (text, color) = if matches!(row, Row::Big(_)) {
+                (t.diff_big, pal.accent)
+            } else {
+                (t.diff_binary, pal.muted)
+            };
+            p.text(
+                Pos2::new(sign_x, cy),
+                Align2::LEFT_CENTER,
+                text,
+                font.clone(),
+                color,
+            );
+        }
     }
 }
 

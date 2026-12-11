@@ -62,6 +62,21 @@ pub struct T {
     /// Pista del control de detener: «Detener proceso (pid 42)».
     pub stop_pid: fn(i32) -> String,
 
+    // Panel de revisión de cambios (diff).
+    /// «21 archivos», en la cabecera.
+    pub diff_files: fn(usize) -> String,
+    /// «37 líneas sin cambios», en un tramo plegado.
+    pub diff_unchanged: fn(u32) -> String,
+    pub diff_big: &'static str,
+    pub diff_binary: &'static str,
+    pub diff_not_repo: &'static str,
+    pub diff_clean: &'static str,
+    pub diff_loading: &'static str,
+    /// Pie con las teclas del panel.
+    pub diff_keys: &'static str,
+    pub diff_full: &'static str,
+    pub diff_close: &'static str,
+
     // Notificación de algo que terminó.
     /// Lo que terminó si no era un agente.
     pub command: &'static str,
@@ -157,6 +172,34 @@ fn stop_pid_en(pid: i32) -> String {
     format!("Stop process (pid {pid})")
 }
 
+fn diff_files_es(n: usize) -> String {
+    match n {
+        1 => "1 archivo".to_string(),
+        n => format!("{n} archivos"),
+    }
+}
+
+fn diff_files_en(n: usize) -> String {
+    match n {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
+    }
+}
+
+fn diff_unchanged_es(n: u32) -> String {
+    match n {
+        1 => "1 línea sin cambios".to_string(),
+        n => format!("{n} líneas sin cambios"),
+    }
+}
+
+fn diff_unchanged_en(n: u32) -> String {
+    match n {
+        1 => "1 unchanged line".to_string(),
+        n => format!("{n} unchanged lines"),
+    }
+}
+
 fn finished_title_es(what: &str) -> String {
     format!("{what} terminó")
 }
@@ -218,6 +261,17 @@ pub const ES: T = T {
     confirm_stop_pid: confirm_stop_pid_es,
     stop_pid: stop_pid_es,
 
+    diff_files: diff_files_es,
+    diff_unchanged: diff_unchanged_es,
+    diff_big: "diff grande: mostrar",
+    diff_binary: "binario",
+    diff_not_repo: "Esta carpeta no es un repositorio git",
+    diff_clean: "Sin cambios",
+    diff_loading: "Calculando cambios…",
+    diff_keys: "↑↓ desplazar   n p cambio   ⌘↑↓ archivo   esc cerrar",
+    diff_full: "Ampliar",
+    diff_close: "Cerrar  ⌘⇧D",
+
     command: "Comando",
     finished_title: finished_title_es,
     finished_body: finished_body_es,
@@ -267,6 +321,17 @@ pub const EN: T = T {
     percent: percent_en,
     confirm_stop_pid: confirm_stop_pid_en,
     stop_pid: stop_pid_en,
+
+    diff_files: diff_files_en,
+    diff_unchanged: diff_unchanged_en,
+    diff_big: "large diff: show",
+    diff_binary: "binary",
+    diff_not_repo: "This folder is not a git repository",
+    diff_clean: "No changes",
+    diff_loading: "Computing changes…",
+    diff_keys: "↑↓ scroll   n p change   ⌘↑↓ file   esc close",
+    diff_full: "Expand",
+    diff_close: "Close  ⌘⇧D",
 
     command: "Command",
     finished_title: finished_title_en,

@@ -10,11 +10,7 @@ mod complete;
 mod config;
 mod dashboard;
 mod debug;
-// Se usa a partir del panel (tarea 5).
-#[allow(dead_code)]
 mod diff;
-// Se usa a partir del panel (tarea 5).
-#[allow(dead_code)]
 mod diff_view;
 mod disk;
 mod drag;
@@ -161,6 +157,8 @@ pub enum Cmd {
     SearchAgents,
     TogglePorts,
     ToggleProcs,
+    /// Panel de revisión de cambios.
+    ToggleDiff,
     FontBigger,
     FontSmaller,
     FontReset,
@@ -203,6 +201,7 @@ impl Keys {
             (Cmd::ToggleAgents, &k.toggle_agents),
             (Cmd::SearchAgents, &k.search_agents),
             (Cmd::TogglePorts, &k.toggle_ports),
+            (Cmd::ToggleDiff, &k.toggle_diff),
             (Cmd::FontBigger, &k.font_bigger),
             (Cmd::FontSmaller, &k.font_smaller),
             (Cmd::FontReset, &k.font_reset),
@@ -268,6 +267,8 @@ struct App {
     installed: Arc<std::sync::Mutex<Option<Vec<session::Agent>>>>,
     show_ports: bool,
     show_procs: bool,
+    /// Panel de revisión de cambios: arranca cerrado y no se guarda.
+    show_diff: bool,
     monitor: procs::Monitor,
     proc_search: String,
     proc_sort_mem: bool,
@@ -370,6 +371,15 @@ pub struct Win {
     pick_base: Option<PathBuf>,
     /// Rama y cambios de la carpeta de la pestaña activa (barra de estado).
     git: git::Watch,
+    /// Panel de revisión: selección, plegados y foco…
+    diff: diff_view::State,
+    /// …el hilo que calcula el diff de la pestaña activa…
+    diff_watch: diff::Watch,
+    /// …el diff que se dibujó por última vez (carpeta, versión y diff)…
+    diff_shown: Option<(PathBuf, u64, Arc<diff::Diff>)>,
+    /// …y la pestaña, su carpeta y su `busy` en la última pasada con el panel abierto
+    /// (`None` = cerrado): al cambiar, se pide el diff aunque no haya actividad.
+    diff_edge: Option<(u64, PathBuf, bool)>,
     /// Vista previa (Quick Look) abierta desde el desplegable de carpetas.
     preview: Option<std::process::Child>,
     /// Si macOS puede mover la ventana ahora mismo (se apaga con el puntero sobre las pestañas).
@@ -445,6 +455,10 @@ impl Win {
             pick_new_tab: false,
             pick_base: None,
             git: git::Watch::new(),
+            diff: Default::default(),
+            diff_watch: diff::Watch::new(),
+            diff_shown: None,
+            diff_edge: None,
             preview: None,
             window_movable: None,
             term_rect: Rect::NOTHING,
@@ -489,6 +503,7 @@ impl App {
             installed: agents::find_installed(&cfg.shell),
             show_ports: cfg.show_ports,
             show_procs: cfg.show_processes,
+            show_diff: false,
             monitor: procs::Monitor::start(),
             proc_search: String::new(),
             proc_sort_mem: false,
@@ -700,6 +715,7 @@ impl App {
                     cmd(m.search_agents, Cmd::SearchAgents),
                     cmd(m.ports_panel, Cmd::TogglePorts),
                     cmd(m.procs_panel, Cmd::ToggleProcs),
+                    cmd(m.diff_panel, Cmd::ToggleDiff),
                     Entry::Separator,
                     cmd(m.font_bigger, Cmd::FontBigger),
                     cmd(m.font_smaller, Cmd::FontSmaller),
@@ -1341,6 +1357,122 @@ impl App {
         }
     }
 
+    /// Abre o cierra el panel de revisión. Comparte hueco con Puertos y Procesos: abrirlo
+    /// los oculta (y al revés, ver `toggle_ports`).
+    fn set_diff(&mut self, on: bool) {
+        self.show_diff = on;
+        if on {
+            self.show_ports = false;
+            self.show_procs = false;
+            self.w.diff.focus = true;
+        } else {
+            self.w.diff.focus = false;
+            self.w.diff.full = false;
+        }
+    }
+
+    fn toggle_ports(&mut self) {
+        self.show_ports = !self.show_ports;
+        if self.show_ports {
+            self.set_diff(false);
+        }
+    }
+
+    fn toggle_procs(&mut self) {
+        self.show_procs = !self.show_procs;
+        if self.show_procs {
+            self.set_diff(false);
+        }
+    }
+
+    /// Paso `diff …` del guion.
+    fn script_diff(&mut self, what: &str) {
+        let (kind, arg) = what.split_once(' ').unwrap_or((what, ""));
+        let n: Option<usize> = arg.trim().parse().ok();
+        match kind {
+            "open" => self.set_diff(true),
+            "close" => self.set_diff(false),
+            "full" => self.w.diff.full = !self.w.diff.full,
+            "fold" | "gap" => {
+                let (Some(n), Some((_, _, d))) = (n, self.w.diff_shown.clone()) else {
+                    eprintln!("guion: diff {what}? (sin diff a la vista)");
+                    return;
+                };
+                let st = &mut self.w.diff;
+                let found = st
+                    .rows(&d)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| match kind {
+                        "fold" => matches!(r, diff_view::Row::File(i) if *i == n),
+                        _ => matches!(r, diff_view::Row::Gap { .. }),
+                    })
+                    .nth(if kind == "fold" { 0 } else { n })
+                    .map(|(k, _)| k);
+                match found {
+                    Some(k) => {
+                        st.sel = k;
+                        st.toggle(&d);
+                        st.follow = true;
+                    }
+                    None => eprintln!("guion: diff {what}? (no existe)"),
+                }
+            }
+            _ => eprintln!("guion: diff {what}?"),
+        }
+    }
+
+    /// Pide el diff de la pestaña activa y lo deja listo para dibujar: lo que hay, y la rama.
+    /// Con un resultado nuevo, la selección se ancla a la misma línea; mientras se calcula
+    /// el de la misma carpeta, se sigue viendo el anterior.
+    fn diff_poll(&mut self, ctx: &egui::Context) -> (diff::Loaded, Option<String>) {
+        let Some(s) = self.w.sessions.get_mut(self.w.active) else {
+            return (diff::Loaded::Pending, None);
+        };
+        let cwd = s.cwd.clone();
+        let edge = (s.id, cwd.clone(), s.busy);
+        let (activity, git_activity) = (s.activity, s.git_activity());
+        // Solo en los bordes (abrir, otra pestaña u otra carpeta, el agente acaba): una
+        // consulta forzada por cuadro lanzaría un hilo por cuadro.
+        let urgent = match &self.w.diff_edge {
+            None => true,
+            Some((id, dir, busy)) => *id != edge.0 || *dir != edge.1 || (*busy && !edge.2),
+        };
+        self.w.diff_edge = Some(edge);
+        let branch = self
+            .w
+            .git
+            .info(ctx, &cwd, git_activity)
+            .map(|i| i.branch)
+            .filter(|b| !b.is_empty());
+        let (loaded, version) = self.w.diff_watch.get(ctx, &cwd, activity, urgent);
+        let loaded = match loaded {
+            diff::Loaded::Ready(d) => {
+                let seen = self.w.diff_shown.as_ref().map(|(_, v, _)| *v);
+                if seen != Some(version) {
+                    // El ancla se toma con el diff viejo, con el que se construyeron las filas.
+                    let anchor = self
+                        .w
+                        .diff_shown
+                        .as_ref()
+                        .and_then(|(_, _, old)| self.w.diff.anchor(old));
+                    self.w.diff.invalidate();
+                    if let Some(a) = anchor {
+                        self.w.diff.restore(&d, a);
+                    }
+                    self.w.diff_shown = Some((cwd, version, d.clone()));
+                }
+                diff::Loaded::Ready(d)
+            }
+            diff::Loaded::Pending => match &self.w.diff_shown {
+                Some((dir, _, d)) if *dir == cwd => diff::Loaded::Ready(d.clone()),
+                _ => diff::Loaded::Pending,
+            },
+            diff::Loaded::NotRepo => diff::Loaded::NotRepo,
+        };
+        (loaded, branch)
+    }
+
     fn select(&mut self, i: usize) {
         if i < self.w.sessions.len() {
             self.w.active = i;
@@ -1626,8 +1758,12 @@ impl App {
                 self.show_agents = open;
                 self.show_ports = open;
                 self.show_procs = false;
+                if open {
+                    self.set_diff(false);
+                }
             }
-            Cmd::ToggleProcs => self.show_procs = !self.show_procs,
+            Cmd::ToggleProcs => self.toggle_procs(),
+            Cmd::ToggleDiff => self.set_diff(!self.show_diff),
             Cmd::ToggleAgents => self.show_agents = !self.show_agents,
             Cmd::SearchAgents => {
                 self.show_agents = true;
@@ -1640,7 +1776,7 @@ impl App {
                 edit.cursor.set_char_range(Some(all));
                 edit.store(ctx, id);
             }
-            Cmd::TogglePorts => self.show_ports = !self.show_ports,
+            Cmd::TogglePorts => self.toggle_ports(),
             Cmd::FontBigger => self.zoom = (self.zoom + 1.0).min(24.0),
             Cmd::FontSmaller => self.zoom = (self.zoom - 1.0).max(6.0 - self.cfg.font_size),
             Cmd::FontReset => self.zoom = 0.0,
@@ -1740,7 +1876,7 @@ impl App {
             Some(debug::Step::Shot(path)) => {
                 ctx.request_screenshot(move |image| debug::save_bmp(&path, &image))
             }
-            Some(debug::Step::Procs) => self.show_procs = !self.show_procs,
+            Some(debug::Step::Procs) => self.toggle_procs(),
             Some(debug::Step::Agents(what)) => {
                 let (kind, arg) = what.split_once(' ').unwrap_or((what.as_str(), ""));
                 match kind {
@@ -1760,7 +1896,8 @@ impl App {
                     _ => eprintln!("guion: agents {what}?"),
                 }
             }
-            Some(debug::Step::Ports) => self.show_ports = !self.show_ports,
+            Some(debug::Step::Ports) => self.toggle_ports(),
+            Some(debug::Step::Diff(what)) => self.script_diff(&what),
             Some(debug::Step::Hover) => self.force_hover = !self.force_hover,
             Some(debug::Step::KillPort(port)) => {
                 let pid = self
@@ -2004,7 +2141,7 @@ impl App {
         // siendo la activa, se «uniría» a él en vez de a la terminal.
         let term = self.w.term_rect;
         let side_left = if self.cfg.agents_on_right()
-            && (self.show_ports || self.show_procs)
+            && (self.show_ports || self.show_procs || (self.show_diff && !self.w.diff.full))
             && term.is_positive()
         {
             term.left() - full.left()
@@ -2441,6 +2578,9 @@ impl App {
                 match section {
                     Section::Ports => self.show_ports = !on,
                     Section::Processes => self.show_procs = !on,
+                }
+                if !on {
+                    self.set_diff(false);
                 }
             }
             resp.on_hover_text(hint);
@@ -3485,6 +3625,54 @@ impl shell::App for App {
         }
 
         let metrics = self.metrics(&ctx);
+        // Panel de revisión: en el mismo hueco que Puertos y Procesos o, ampliado, en el de
+        // la terminal (que sigue recibiendo la salida de la pestaña).
+        let diff_font = FontId::new(metrics.font.size - 1.0, metrics.font.family.clone());
+        let diff_loaded = if self.show_diff {
+            Some(self.diff_poll(&ctx))
+        } else {
+            // Cerrado (también desde otra ventana): sin foco ni ampliación, y al abrirlo se
+            // pide el diff en el acto.
+            self.w.diff.focus = false;
+            self.w.diff.full = false;
+            self.w.diff_edge = None;
+            None
+        };
+        let mut diff_action = diff_view::Action::None;
+        if let Some((loaded, branch)) = diff_loaded.as_ref().filter(|_| !self.w.diff.full) {
+            let panel = if agents_right {
+                egui::Panel::left("diff")
+            } else {
+                egui::Panel::right("diff")
+            };
+            panel
+                .default_size(520.0)
+                .size_range(320.0..=1200.0)
+                .resizable(true)
+                .frame(egui::Frame::new().fill(pal.panel))
+                .show(ui, |ui| {
+                    diff_action = diff_view::show(
+                        ui,
+                        &pal,
+                        &mut self.w.diff,
+                        loaded,
+                        branch.as_deref(),
+                        &diff_font,
+                    );
+                });
+        }
+        // Un clic en la terminal le devuelve el teclado.
+        if self.w.diff.focus
+            && !self.w.diff.full
+            && ctx.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| self.w.term_rect.contains(p))
+            })
+        {
+            self.w.diff.focus = false;
+        }
         let focused = self.w.focused;
         if !self.show_agents {
             self.w.agents_search_focus = false;
@@ -3494,7 +3682,8 @@ impl shell::App for App {
         // el historial. Se mira la memoria de egui, que sigue abierta entre cuadros, y también
         // si lo estaba al empezar este (la tecla que lo cerró tampoco es para la terminal).
         let menu_open = menu_was_open || egui::Popup::is_any_open(&ctx);
-        let typing = self.w.search_focus || self.w.agents_search_focus || menu_open;
+        let typing =
+            self.w.search_focus || self.w.agents_search_focus || self.w.diff.focus || menu_open;
         if !typing && self.w.overlay == overlay::Overlay::None {
             self.suggest_key(&ctx);
             self.history_key(&ctx);
@@ -3523,7 +3712,17 @@ impl shell::App for App {
             .frame(egui::Frame::new().fill(fade(pal.bg, opacity)))
             .show(ui, |ui| {
                 self.w.term_rect = ui.max_rect();
-                if let Some(s) = self.w.sessions.get_mut(self.w.active) {
+                if let Some((loaded, branch)) = diff_loaded.as_ref().filter(|_| self.w.diff.full) {
+                    ui.painter().rect_filled(ui.max_rect(), 0.0, pal.panel);
+                    diff_action = diff_view::show(
+                        ui,
+                        &pal,
+                        &mut self.w.diff,
+                        loaded,
+                        branch.as_deref(),
+                        &diff_font,
+                    );
+                } else if let Some(s) = self.w.sessions.get_mut(self.w.active) {
                     let key = (s.id, focused);
                     if view::cursor_woke(self.w.cursor_key.replace(key), key) {
                         s.wake_cursor();
@@ -3574,9 +3773,15 @@ impl shell::App for App {
                 }
             });
 
+        match diff_action {
+            diff_view::Action::Close => self.set_diff(false),
+            diff_view::Action::ToggleFull => self.w.diff.full = !self.w.diff.full,
+            diff_view::Action::None => {}
+        }
         if let Some((chip, rect)) = chip_clicked {
-            // El clic en los cambios no abre nada todavía (el panel de revisión llega después).
-            if chip != session::CHIP_CHANGES {
+            if chip == session::CHIP_CHANGES {
+                self.set_diff(true);
+            } else {
                 self.open_picker(&ctx, chip, rect.left_bottom());
             }
         }
@@ -4469,6 +4674,10 @@ enum Icon {
     Copy,
     Trash,
     Refresh,
+    /// Ampliar (⤢): dos flechas en diagonal hacia fuera.
+    Expand,
+    /// Cerrar (✕).
+    Close,
 }
 
 /// Botón pequeño con un icono dibujado. Devuelve (pulsado, puntero encima).
@@ -4521,6 +4730,15 @@ fn icon_button(
             p.add(path(&[(-5.0, -4.0), (5.0, -4.0)]));
             p.add(path(&[(-1.5, -6.0), (1.5, -6.0)]));
             p.add(path(&[(-4.0, -4.0), (-3.5, 5.5), (3.5, 5.5), (4.0, -4.0)]));
+        }
+        Icon::Expand => {
+            p.add(path(&[(-4.5, 4.5), (4.5, -4.5)]));
+            p.add(path(&[(0.5, -4.5), (4.5, -4.5), (4.5, -0.5)]));
+            p.add(path(&[(-4.5, 0.5), (-4.5, 4.5), (-0.5, 4.5)]));
+        }
+        Icon::Close => {
+            p.add(path(&[(-4.0, -4.0), (4.0, 4.0)]));
+            p.add(path(&[(4.0, -4.0), (-4.0, 4.0)]));
         }
         Icon::Refresh => {
             let r = 5.0;

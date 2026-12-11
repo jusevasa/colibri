@@ -122,6 +122,8 @@ pub struct Keys {
     pub search_agents: String,
     pub toggle_ports: String,
     pub toggle_processes: String,
+    /// Panel de revisión de cambios (diff de git de la pestaña activa).
+    pub toggle_diff: String,
     pub font_bigger: String,
     pub font_smaller: String,
     pub font_reset: String,
@@ -255,6 +257,7 @@ impl Default for Keys {
             search_agents: "cmd+shift+f".into(),
             toggle_ports: "cmd+shift+p".into(),
             toggle_processes: "cmd+shift+m".into(),
+            toggle_diff: "cmd+shift+d".into(),
             font_bigger: "cmd+=".into(),
             font_smaller: "cmd+-".into(),
             font_reset: "cmd+0".into(),

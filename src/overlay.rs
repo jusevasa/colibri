@@ -1326,6 +1326,7 @@ impl App {
             (o.search_agents, Cmd::SearchAgents),
             (o.ports_panel, Cmd::TogglePorts),
             (o.procs_panel, Cmd::ToggleProcs),
+            (o.diff_panel, Cmd::ToggleDiff),
             (o.toggle_panel, Cmd::TogglePanel),
             (o.font_bigger, Cmd::FontBigger),
             (o.font_smaller, Cmd::FontSmaller),

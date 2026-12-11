@@ -22,6 +22,10 @@ pub enum Step {
     /// Panel de agentes: `agents filter all|waiting|working`, `agents search <texto>` o
     /// `agents focus` (da el teclado al buscador), `agents folder` (botón de carpeta).
     Agents(String),
+    /// Panel de revisión de cambios: `diff open|close|full`, `diff fold <n>` (pliega o
+    /// despliega el archivo n) y `diff gap <n>` (abre el tramo n, contando desde 0 entre
+    /// todos los tramos sin cambios).
+    Diff(String),
     /// Dibuja los botones de las filas como si el puntero estuviera encima.
     Hover,
     /// Detiene el proceso que escucha en ese puerto (mismo camino que el botón).
@@ -104,6 +108,7 @@ impl Script {
                     "procs" => Step::Procs,
                     "ports" => Step::Ports,
                     "agents" => Step::Agents(arg.to_string()),
+                    "diff" => Step::Diff(arg.to_string()),
                     "hover" => Step::Hover,
                     "killport" => Step::KillPort(arg.parse().ok()?),
                     "open" => Step::Open(arg.to_string()),
