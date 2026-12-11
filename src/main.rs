@@ -1777,8 +1777,16 @@ impl App {
         let loaded = match loaded {
             diff::Loaded::Ready(d) => {
                 let seen = self.w.diff_shown.as_ref().map(|(_, v, _)| *v);
+                // Un guardado espera su diff (`State::held_since`) y ya llegó una consulta
+                // posterior: se vuelve a mezclar aunque el diff sea el mismo (no sube la
+                // versión), o el archivo se quedaría congelado.
+                let watched = self.w.diff_watch.seen();
+                let held = self
+                    .diff_ref()
+                    .and_then(|st| st.held_since())
+                    .is_some_and(|l| watched > l);
                 let d = match &self.w.diff_shown {
-                    Some((_, _, shown)) if seen == Some(version) => shown.clone(),
+                    Some((_, _, shown)) if seen == Some(version) && !held => shown.clone(),
                     _ => {
                         // Los archivos con cambios sin guardar no cambian (`State::merge`).
                         // Las anclas se toman con el diff viejo, con el que se construyeron

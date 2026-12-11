@@ -65,6 +65,10 @@ struct Hold {
     to: Vec<Option<u32>>,
     from: Vec<Option<u32>>,
     launched: u64,
+    /// Ya llegó una consulta posterior y no se pudo soltar (el archivo no sale en ella y
+    /// tiene cambios nuevos): `held_since` deja de pedir que se mezcle en cada pasada; se
+    /// vuelve a intentar con el próximo diff distinto.
+    tried: bool,
 }
 
 impl Edit {
@@ -109,6 +113,7 @@ impl Edit {
             to,
             from,
             launched: diff::launched(),
+            tried: false,
         });
         Ok(())
     }
@@ -583,6 +588,17 @@ impl State {
         v
     }
 
+    /// `diff::launched()` del guardado más antiguo que aún espera su diff (`Hold`): la ventana
+    /// vuelve a pasar el diff por `merge` en cuanto `Watch::seen()` lo pasa, aunque el diff no
+    /// haya cambiado (una consulta en marcha al guardar pudo leer ya lo guardado, y la que se
+    /// pidió después da lo mismo y no sube la versión).
+    pub fn held_since(&self) -> Option<u64> {
+        self.edits
+            .values()
+            .filter_map(|e| e.hold.as_ref().filter(|h| !h.tried).map(|h| h.launched))
+            .min()
+    }
+
     /// Hay un archivo con el cursor: las teclas van al texto.
     pub fn editing(&self) -> bool {
         self.editing.is_some()
@@ -833,13 +849,23 @@ impl State {
             let path = e.file.path.clone();
             let fresh = new.files.iter().find(|f| f.path == path);
             // Llegó lo guardado: el diff ya es el del disco guardado, como el mapa del Buffer.
-            if e.hold.as_ref().is_some_and(|h| seen > h.launched)
-                && (fresh.is_some() || !e.buf.dirty())
+            if let Some(h) = e.hold.as_mut()
+                && seen > h.launched
             {
-                e.hold = None;
-                if let Some(f) = fresh {
-                    e.file = f.clone();
+                if fresh.is_some() || !e.buf.dirty() {
+                    e.hold = None;
+                    if let Some(f) = fresh {
+                        e.file = f.clone();
+                    }
+                } else {
+                    h.tried = true;
                 }
+            }
+            // Sin cambios, sin guardado pendiente y sin el cursor (Esc durante la espera):
+            // ya no hace falta.
+            if !e.buf.dirty() && e.hold.is_none() && self.editing.as_ref() != Some(key) {
+                gone.push(key.clone());
+                continue;
             }
             if e.buf.dirty() || e.hold.is_some() {
                 let files = &mut out.get_or_insert_with(|| (*new).clone()).files;
@@ -1892,6 +1918,8 @@ fn rows_ui(
     }
     let mut clicked = None;
     let mut double = None;
+    // Fila del cursor de edición y cuánto se desplazó su texto (para los clics en ella).
+    let mut caret_row = None;
     // El campo se dibuja con lo escrito fuera de `state` (la lista lo toma prestado).
     let mut comment = state.comment.take();
     let mut grab = std::mem::take(&mut state.comment_focus);
@@ -1941,9 +1969,11 @@ fn rows_ui(
                     clicked = Some((k, x));
                 }
                 let selected = lit && (sel_lo..=sel_hi).contains(&k);
-                draw_row(
+                if let Some(shift) = draw_row(
                     ui, pal, state, d, row, rect, selected, font, &bold, cw, t, active,
-                );
+                ) {
+                    caret_row = Some((k, shift));
+                }
             }
         })
     });
@@ -1980,7 +2010,7 @@ fn rows_ui(
         col_at(&text, x, cw)
     };
     if let Some((k, x)) = clicked {
-        let col = col_of(state, k, x);
+        let col = col_of(state, k, click_x(x, k, caret_row));
         // Editando, un clic en una línea del mismo archivo lleva el cursor ahí; en otra
         // parte, deja de editar.
         if !state.click_edit(d, k, col) {
@@ -1997,7 +2027,7 @@ fn rows_ui(
     }
     let mut result = result;
     if let Some((k, x)) = double {
-        let col = col_of(state, k, x);
+        let col = col_of(state, k, click_x(x, k, caret_row));
         state.pick(d, k);
         let moved = state.editing() && state.click_edit(d, k, col);
         if !moved && !state.start_edit(d, Some(col)) {
@@ -2130,7 +2160,7 @@ fn draw_row(
     cw: f32,
     t: &i18n::chrome::T,
     active: bool,
-) {
+) -> Option<f32> {
     let p = ui.painter();
     let cy = rect.center().y;
     let x0 = rect.left() + 10.0;
@@ -2141,6 +2171,7 @@ fn draw_row(
     let text_w = rect.right() - 8.0 - text_x;
     let dot_font = FontId::proportional((font.size * 0.55).round());
     let mut caret_rect = None;
+    let mut caret_shift = None;
     let preedit = state.preedit.clone();
     let mut line = |look: LineLook| {
         let LineLook {
@@ -2201,6 +2232,9 @@ fn draw_row(
         let shift = head_w.map_or(0.0, |w| {
             scroll_x(w + text_width(ui, &preedit, font), text_w, 2.0 * cw)
         });
+        if head_w.is_some() {
+            caret_shift = Some(shift);
+        }
         let mut job = colored(text, spans, font, pal);
         if caret.is_none() {
             job.wrap = egui::text::TextWrapping::truncate_at_width(text_w.max(1.0));
@@ -2447,6 +2481,17 @@ fn draw_row(
     }
     if caret_rect.is_some() {
         state.caret = caret_rect;
+    }
+    caret_shift
+}
+
+/// Punto del texto de la fila `k` bajo un clic a `x` puntos del inicio de la columna del
+/// texto: en la fila del cursor, desplazada (`caret`: su fila y cuánto), se suma lo que se
+/// desplazó.
+fn click_x(x: f32, k: usize, caret: Option<(usize, f32)>) -> f32 {
+    match caret {
+        Some((row, shift)) if row == k => x + shift,
+        _ => x,
     }
 }
 
@@ -3783,6 +3828,92 @@ mod tests {
         assert!(r.iter().all(|row| !matches!(row, Row::Written { .. })));
         let textos: Vec<String> = r.iter().filter_map(|&row| s.row_text(&m2, row)).collect();
         assert_eq!(textos, ["l5", "viejo", "l6", "n", "l7", "l8"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clic_en_la_fila_desplazada_suma_el_desplazamiento() {
+        assert_eq!(click_x(30.0, 4, Some((4, 120.0))), 150.0);
+        assert_eq!(click_x(30.0, 5, Some((4, 120.0))), 30.0);
+        assert_eq!(click_x(30.0, 4, None), 30.0);
+        // Con el desplazamiento, la columna es la del texto de verdad.
+        assert_eq!(
+            col_at(
+                "abcdefghij",
+                click_x(2.0 * 8.0, 0, Some((0, 5.0 * 8.0))),
+                8.0
+            ),
+            7
+        );
+    }
+
+    /// Una consulta en marcha al guardar ya leyó lo guardado; la que se pidió después da el
+    /// mismo diff (la versión no sube): basta con que `seen` pase al guardado.
+    #[test]
+    fn la_espera_tras_guardar_se_suelta_con_un_diff_igual() {
+        let dir = carpeta("espera", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, None));
+        s.edit(&d, EditOp::Insert("x".into()));
+        assert_eq!(s.held_since(), None);
+        assert!(matches!(s.save_current(&d), Ok(Some(_))));
+        let held = s.held_since().expect("espera tras guardar");
+        let mut b = bloque(5);
+        b.lines[2].text = "l6x".into();
+        let d2 = en(&dir, vec![file("a.rs", vec![b])]);
+        // La de antes del guardado (o la misma de antes, con `seen` sin pasar): sigue.
+        let m = s.merge(Arc::new(d2.clone()), held);
+        assert_eq!(m.files[0], d.files[0]);
+        assert!(s.held_since().is_some());
+        // El mismo diff, con `seen` ya después del guardado: se suelta.
+        let m = s.merge(Arc::new(d2.clone()), held + 1);
+        assert_eq!(*m, d2);
+        assert_eq!(s.held_since(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn esc_durante_la_espera_suelta_la_copia_al_llegar_el_diff() {
+        let dir = carpeta("esc-espera", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, None));
+        s.edit(&d, EditOp::Insert("x".into()));
+        assert!(matches!(s.save_current(&d), Ok(Some(_))));
+        s.stop_edit();
+        // Mientras espera su diff, la copia se queda (sus filas usan el mapa de antes).
+        assert_eq!(s.edits.len(), 1);
+        let mut b = bloque(5);
+        b.lines[2].text = "l6x".into();
+        let d2 = en(&dir, vec![file("a.rs", vec![b])]);
+        let m = s.merge(Arc::new(d2.clone()), u64::MAX);
+        assert_eq!(*m, d2);
+        assert!(s.edits.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn espera_que_no_se_puede_soltar_no_pide_mezclar_cada_pasada() {
+        let dir = carpeta("espera-fija", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, None));
+        s.edit(&d, EditOp::Insert("x".into()));
+        assert!(matches!(s.save_current(&d), Ok(Some(_))));
+        // Cambios nuevos y un diff donde el archivo ya no sale: no se suelta, pero tampoco
+        // vuelve a pedirse en cada pasada.
+        s.edit(&d, EditOp::Insert("y".into()));
+        let vacio = en(&dir, vec![]);
+        let m = s.merge(Arc::new(vacio), u64::MAX);
+        assert_eq!(m.files.len(), 1);
+        assert_eq!(s.held_since(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
