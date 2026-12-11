@@ -16,6 +16,7 @@ mod disk;
 mod drag;
 mod git;
 mod grid;
+mod highlight;
 mod history;
 mod hotkey;
 mod i18n;
