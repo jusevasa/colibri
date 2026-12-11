@@ -675,6 +675,7 @@ pub fn load(dir: &Path) -> Option<Diff> {
         }
         if let Status::Renamed { from } = &f.status
             && let Some((_, header, _)) = staged.files.get(from)
+            && header.contains("\ndeleted file mode ")
         {
             f.index.from_staged_header = header.clone();
         }
@@ -1717,6 +1718,45 @@ index 1111111..2222222 100644
         apply_stage(&dir, f, &op("p.txt", &[])).unwrap();
         let estado = salida(&dir, &["diff", "--cached", "--name-status"]);
         assert!(estado.contains("q.txt\tp.txt"), "{estado}");
+        assert!(salida(&dir, &["diff", "--name-only"]).is_empty());
+    }
+
+    #[test]
+    fn renombrado_con_la_vieja_solo_editada_no_lee_full() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("q.txt"), lineas(20)).unwrap();
+        commit_all(&dir);
+        // Una edición de q.txt preparada; luego q.txt se borra del disco y p.txt se añade
+        // con el mismo contenido: `A p.txt` / `MD q.txt`, la vieja no está borrada en el índice.
+        std::fs::write(dir.join("q.txt"), con(20, &[(3, "X3")])).unwrap();
+        run(&dir, &["add", "q.txt"]);
+        std::fs::copy(dir.join("q.txt"), dir.join("p.txt")).unwrap();
+        std::fs::remove_file(dir.join("q.txt")).unwrap();
+        run(&dir, &["add", "p.txt"]);
+        let d = load(&dir).unwrap();
+        let f = renombrado(&d);
+        assert_ne!(f.stage(), Stage::Full);
+        assert!(f.index.from_staged_header.is_empty());
+    }
+
+    #[test]
+    fn renombrado_parcial_lee_partial_y_se_prepara() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("q.txt"), lineas(20)).unwrap();
+        commit_all(&dir);
+        run(&dir, &["mv", "q.txt", "p.txt"]);
+        // Solo el primer cambio, preparado; el segundo, no.
+        std::fs::write(dir.join("p.txt"), con(20, &[(3, "X3")])).unwrap();
+        run(&dir, &["add", "p.txt"]);
+        std::fs::write(dir.join("p.txt"), con(20, &[(3, "X3"), (18, "X18")])).unwrap();
+        let d = load(&dir).unwrap();
+        let f = renombrado(&d);
+        assert_eq!(f.stage(), Stage::Partial);
+        apply_stage(&dir, f, &op("p.txt", &[0])).unwrap();
+        let d = load(&dir).unwrap();
+        assert_eq!(renombrado(&d).stage(), Stage::Full);
         assert!(salida(&dir, &["diff", "--name-only"]).is_empty());
     }
 
