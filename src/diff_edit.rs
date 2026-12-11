@@ -286,6 +286,22 @@ impl Buffer {
         }
     }
 
+    /// ⌘X sin nada elegido: quita la línea del cursor entera y devuelve su texto. El cursor
+    /// va al principio de la que ocupa su sitio (la de encima si era la última); la única
+    /// línea del archivo se vacía. Un paso de deshacer.
+    pub fn cut_line(&mut self) -> String {
+        let c = self.clamp(self.cursor);
+        let text = self.lines[c.line].clone();
+        if self.lines.len() == 1 {
+            let new = vec![(String::new(), self.origin[0], self.crlf[0])];
+            self.edit(Kind::Other, 0, 1, new, Cursor { line: 0, col: 0 });
+        } else {
+            let line = c.line.min(self.lines.len() - 2);
+            self.edit(Kind::Other, c.line, 1, Vec::new(), Cursor { line, col: 0 });
+        }
+        text
+    }
+
     /// Une la línea `top + 1` al final de `top`: la unida pierde su origen y la que queda se
     /// lleva el final de línea de la de abajo (el que de verdad cierra el texto unido).
     fn join(&mut self, top: usize) {
@@ -688,6 +704,32 @@ mod tests {
         // El cursor se recorta también a la última línea.
         b.set_cursor(at(50, 0));
         assert_eq!(b.cursor(), at(1, 0));
+    }
+
+    #[test]
+    fn cortar_la_linea_del_cursor() {
+        let tmp = Tmp::new("cortar");
+        let path = tmp.file("a.txt", "uno\ndos\ntres\n");
+        let mut b = Buffer::open(&path).unwrap();
+        b.set_cursor(at(1, 2));
+        assert_eq!(b.cut_line(), "dos");
+        assert_eq!(b.lines(), ["uno", "tres"]);
+        assert_eq!(b.cursor(), at(1, 0));
+        // La última: el cursor sube a la que queda encima.
+        b.set_cursor(at(1, 0));
+        assert_eq!(b.cut_line(), "tres");
+        assert_eq!(b.lines(), ["uno"]);
+        assert_eq!(b.cursor(), at(0, 0));
+        // La única se vacía (el archivo no se queda sin líneas).
+        assert_eq!(b.cut_line(), "uno");
+        assert_eq!(b.lines(), [""]);
+        // Se deshace de una vez cada corte.
+        assert!(b.undo());
+        assert_eq!(b.lines(), ["uno"]);
+        assert!(b.undo());
+        assert!(b.undo());
+        assert_eq!(b.lines(), ["uno", "dos", "tres"]);
+        assert!(!b.dirty());
     }
 
     #[test]

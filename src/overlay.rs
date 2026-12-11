@@ -1470,6 +1470,7 @@ impl App {
             (o.ports_panel, Cmd::TogglePorts),
             (o.procs_panel, Cmd::ToggleProcs),
             (o.diff_panel, Cmd::ToggleDiff),
+            (o.diff_focus, Cmd::FocusDiff),
             (o.toggle_panel, Cmd::TogglePanel),
             (o.font_bigger, Cmd::FontBigger),
             (o.font_smaller, Cmd::FontSmaller),

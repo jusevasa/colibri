@@ -164,6 +164,8 @@ pub enum Cmd {
     ToggleProcs,
     /// Panel de revisión de cambios.
     ToggleDiff,
+    /// Teclado de la terminal al panel de cambios y al revés.
+    FocusDiff,
     FontBigger,
     FontSmaller,
     FontReset,
@@ -207,6 +209,7 @@ impl Keys {
             (Cmd::SearchAgents, &k.search_agents),
             (Cmd::TogglePorts, &k.toggle_ports),
             (Cmd::ToggleDiff, &k.toggle_diff),
+            (Cmd::FocusDiff, &k.focus_diff),
             (Cmd::FontBigger, &k.font_bigger),
             (Cmd::FontSmaller, &k.font_smaller),
             (Cmd::FontReset, &k.font_reset),
@@ -743,6 +746,7 @@ impl App {
                     cmd(m.ports_panel, Cmd::TogglePorts),
                     cmd(m.procs_panel, Cmd::ToggleProcs),
                     cmd(m.diff_panel, Cmd::ToggleDiff),
+                    cmd(m.diff_focus, Cmd::FocusDiff),
                     Entry::Separator,
                     cmd(m.font_bigger, Cmd::FontBigger),
                     cmd(m.font_smaller, Cmd::FontSmaller),
@@ -1471,6 +1475,28 @@ impl App {
         }
     }
 
+    /// ⌘E: el teclado pasa de la terminal al panel de cambios o al revés (ampliado, el panel
+    /// vuelve a su hueco al dejarlo, como con Esc). Cerrado, lo abre con el teclado.
+    fn focus_diff(&mut self) {
+        let ctx = self.w.ctx.clone();
+        if !self.diff_open() {
+            self.set_diff(true);
+        } else if let Some(st) = self.diff_state() {
+            st.toggle_focus();
+        }
+        let panel = self.diff_ref().is_some_and(|st| st.focus);
+        // El foco de egui lo tiene la terminal: sin quitárselo, el panel no toma las teclas
+        // (`diff_free`). Al volver, la terminal lo pide sola (`view::show_grid`).
+        ctx.memory_mut(|m| {
+            if panel {
+                m.request_focus(diff_view::keys_id());
+            } else {
+                m.surrender_focus(diff_view::keys_id());
+            }
+        });
+        ctx.request_repaint();
+    }
+
     /// Antes de cerrar el panel, una pestaña o la ventana, o de salir, con las pestañas `ids`:
     /// true si nada sin guardar se perdería (adelante). Si no, abre en esta ventana la
     /// pregunta (`Overlay::Ask`, que sigue con `then` tras «Guardar» o «Descartar») y
@@ -1655,6 +1681,8 @@ impl App {
         match kind {
             "open" => self.set_diff(true),
             "close" => self.set_diff(false),
+            // Como ⌘E.
+            "focus" => self.focus_diff(),
             "full" => {
                 if let Some(st) = self.diff_state() {
                     st.full = !st.full;
@@ -2309,6 +2337,7 @@ impl App {
             }
             Cmd::ToggleProcs => self.toggle_procs(),
             Cmd::ToggleDiff => self.set_diff(!self.diff_open()),
+            Cmd::FocusDiff => self.focus_diff(),
             Cmd::ToggleAgents => self.show_agents = !self.show_agents,
             Cmd::SearchAgents => {
                 self.show_agents = true;
@@ -4425,6 +4454,10 @@ impl shell::App for App {
                         diff_note.as_deref(),
                     );
                 } else if let Some(s) = self.w.sessions.get_mut(self.w.active) {
+                    // Con el teclado en el panel de cambios, el cursor de la terminal se pinta
+                    // como sin foco (hueco, sin parpadeo ni cuadros); al volver, parpadea de
+                    // nuevo `BLINK_STOP` para encontrarlo (`cursor_woke`).
+                    let focused = focused && !diff_focus;
                     let key = (s.id, focused);
                     if view::cursor_woke(self.w.cursor_key.replace(key), key) {
                         s.wake_cursor();
@@ -4497,6 +4530,16 @@ impl shell::App for App {
                 diff_view::Action::StaleEdit => self.diff_stale(),
                 diff_view::Action::Save => next = self.diff_save(),
                 diff_view::Action::SaveConflict(path) => self.ask_conflict(path),
+                diff_view::Action::Copied(n) => {
+                    if let Some(tab) = self.active_id() {
+                        self.diff_notice(tab, (i18n::t().chrome.diff_copied)(n), 2);
+                    }
+                }
+                diff_view::Action::NoText => {
+                    if let Some(tab) = self.active_id() {
+                        self.diff_notice(tab, i18n::t().chrome.diff_no_text.to_string(), 3);
+                    }
+                }
                 diff_view::Action::None => {}
             }
         }

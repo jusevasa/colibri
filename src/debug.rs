@@ -22,7 +22,8 @@ pub enum Step {
     /// Panel de agentes: `agents filter all|waiting|working`, `agents search <texto>` o
     /// `agents focus` (da el teclado al buscador), `agents folder` (botón de carpeta).
     Agents(String),
-    /// Panel de revisión de cambios: `diff open|close|full`, `diff fold <n>` (pliega o
+    /// Panel de revisión de cambios: `diff open|close|full`, `diff focus` (como ⌘E: el
+    /// teclado de la terminal al panel o al revés), `diff fold <n>` (pliega o
     /// despliega el archivo n), `diff gap <n>` (abre el tramo n, contando desde 0 entre
     /// todos los tramos sin cambios), `diff select <n>` (elige la fila n, desde 0),
     /// `diff extend <±n>` (como ⇧↓/⇧↑ n veces), `diff stage` (como pulsar `s`),

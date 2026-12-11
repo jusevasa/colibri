@@ -83,6 +83,10 @@ pub struct T {
     pub diff_unsaved: &'static str,
     /// Aviso del pie cuando `e` (o el doble clic) cae en algo que no se puede editar.
     pub diff_cant_edit: &'static str,
+    /// `y` o ⌘C en el panel de cambios: cuántas líneas se copiaron.
+    pub diff_copied: fn(usize) -> String,
+    /// ⌘V editando con algo que no es texto (una imagen) en el portapapeles.
+    pub diff_no_text: &'static str,
     /// Aviso del pie cuando `e` (o el doble clic) cae en un archivo que cambió en el disco
     /// desde el diff que se ve: se espera al diff nuevo.
     pub diff_edit_stale: &'static str,
@@ -222,6 +226,20 @@ fn diff_files_en(n: usize) -> String {
     }
 }
 
+fn diff_copied_es(n: usize) -> String {
+    match n {
+        1 => "Copiado: 1 línea".to_string(),
+        n => format!("Copiado: {n} líneas"),
+    }
+}
+
+fn diff_copied_en(n: usize) -> String {
+    match n {
+        1 => "Copied 1 line".to_string(),
+        n => format!("Copied {n} lines"),
+    }
+}
+
 fn diff_save_failed_es(err: &str) -> String {
     format!("No se pudo guardar: {err}")
 }
@@ -321,10 +339,12 @@ pub const ES: T = T {
     diff_not_repo: "Esta carpeta no es un repositorio git",
     diff_clean: "Sin cambios",
     diff_loading: "Calculando cambios…",
-    diff_keys: "↑↓ desplazar   n p cambio   ⌘↑↓ archivo   ↵ plegar/abrir   s preparar   c comentar   e editar   esc volver a la terminal",
-    diff_edit_keys: "←→↑↓ mover   ⌘Z deshacer   ⇧⌘Z rehacer   ⌘S guardar   esc dejar de editar",
+    diff_keys: "↑↓ jk desplazar   V elegir líneas   y copiar   n p cambio   ⌘↑↓ archivo   ↵ plegar/abrir   s preparar   c comentar   e editar   esc ⌘E volver a la terminal",
+    diff_edit_keys: "←→↑↓ mover   ⌘C ⌘X línea   ⌘Z deshacer   ⇧⌘Z rehacer   ⌘S guardar   esc dejar de editar",
     diff_unsaved: "● sin guardar",
     diff_cant_edit: "Esta línea no se puede editar",
+    diff_copied: diff_copied_es,
+    diff_no_text: "El portapapeles no tiene texto",
     diff_edit_stale: "El archivo cambió; espera a que se actualice",
     diff_save_failed: diff_save_failed_es,
     diff_shell_exited: "El shell terminó; guarda o descarta los cambios",
@@ -399,10 +419,12 @@ pub const EN: T = T {
     diff_not_repo: "This folder is not a git repository",
     diff_clean: "No changes",
     diff_loading: "Computing changes…",
-    diff_keys: "↑↓ scroll   n p change   ⌘↑↓ file   ↵ fold/open   s stage   c comment   e edit   esc back to terminal",
-    diff_edit_keys: "←→↑↓ move   ⌘Z undo   ⇧⌘Z redo   ⌘S save   esc stop editing",
+    diff_keys: "↑↓ jk scroll   V select lines   y copy   n p change   ⌘↑↓ file   ↵ fold/open   s stage   c comment   e edit   esc ⌘E back to terminal",
+    diff_edit_keys: "←→↑↓ move   ⌘C ⌘X line   ⌘Z undo   ⇧⌘Z redo   ⌘S save   esc stop editing",
     diff_unsaved: "● unsaved",
     diff_cant_edit: "This line can't be edited",
+    diff_copied: diff_copied_en,
+    diff_no_text: "The clipboard has no text",
     diff_edit_stale: "The file changed; wait for it to refresh",
     diff_save_failed: diff_save_failed_en,
     diff_shell_exited: "The shell exited; save or discard your changes",
@@ -468,6 +490,10 @@ mod tests {
 
     #[test]
     fn plurales() {
+        assert_eq!((ES.diff_copied)(1), "Copiado: 1 línea");
+        assert_eq!((ES.diff_copied)(3), "Copiado: 3 líneas");
+        assert_eq!((EN.diff_copied)(1), "Copied 1 line");
+        assert_eq!((EN.diff_copied)(3), "Copied 3 lines");
         assert_eq!((ES.web_servers)(0), "0 servidores web");
         assert_eq!((ES.web_servers)(1), "1 servidor web");
         assert_eq!((ES.web_servers)(3), "3 servidores web");

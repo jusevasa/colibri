@@ -138,6 +138,8 @@ pub enum EditOp {
     Down,
     Undo,
     Redo,
+    /// ⌘X sin nada elegido: quita la línea del cursor (ya copiada).
+    CutLine,
 }
 
 /// Espacios y tabuladores al principio de `text`.
@@ -188,6 +190,11 @@ pub struct State {
     /// Otro extremo de la selección de varias líneas (⇧↑ ⇧↓), siempre en el archivo de `sel`;
     /// `None` = solo la fila `sel`. Cualquier otro movimiento la deshace.
     mark: Option<usize>,
+    /// La selección se empezó con `V` (al estilo de vim): las flechas la amplían, como j y k,
+    /// en vez de deshacerla.
+    visual: bool,
+    /// Fila donde empezó a arrastrarse el puntero (elige filas enteras hasta la de debajo).
+    drag: Option<usize>,
     pub focus: bool,
     pub full: bool,
     /// La próxima pasada desplaza la lista para que se vea `sel` (tras moverla con el teclado
@@ -672,7 +679,7 @@ impl State {
     /// (no es UTF-8, pasa de `BIG_LINES` líneas…); `Refusal::Stale` si el disco ya no es el
     /// del diff que se ve (las filas caerían en otras líneas): hay que esperar al diff nuevo.
     pub fn try_edit(&mut self, diff: &Diff, col: Option<usize>) -> Result<(), Refusal> {
-        self.mark = None;
+        self.clear_mark();
         self.goal = None;
         self.check_root(diff);
         let sel = self.sel;
@@ -792,6 +799,9 @@ impl State {
             EditOp::Redo => {
                 b.redo();
             }
+            EditOp::CutLine => {
+                b.cut_line();
+            }
             EditOp::Up | EditOp::Down => {}
         }
         // Mientras tuvo cambios su diff se quedó como estaba: si el agente lo escribió
@@ -882,7 +892,7 @@ impl State {
         if let Some(e) = self.edits.get_mut(&path) {
             e.buf.set_cursor(Cursor { line, col });
         }
-        self.mark = None;
+        self.clear_mark();
         self.goal = None;
         self.sel = k;
         self.preedit.clear();
@@ -1074,7 +1084,7 @@ impl State {
                 self.sel = self.rows.len().saturating_sub(1);
             }
             if self.mark.is_some_and(|m| m >= self.rows.len()) {
-                self.mark = None;
+                self.clear_mark();
             }
         }
         &self.rows
@@ -1112,7 +1122,7 @@ impl State {
 
     /// Suelta filas y texto leído de los tramos (lo pesado), sin tocar las anclas guardadas.
     pub fn shed(&mut self) {
-        self.mark = None;
+        self.clear_mark();
         self.close_comment(true);
         self.rows = Vec::new();
         self.texts = HashMap::new();
@@ -1152,6 +1162,7 @@ impl State {
         };
         // El otro extremo de la selección, anclado igual (preparar un bloque trae un diff
         // nuevo y la selección sigue ahí para quitarlo con otra `s`).
+        let visual = std::mem::take(&mut self.visual);
         let mark_anchor = match (old, self.mark.take()) {
             (Some(o), Some(m)) => self.anchor_at(o, m),
             _ => None,
@@ -1167,6 +1178,7 @@ impl State {
             && self.rows.get(self.sel).map(|&r| row_file(r)) == Some(row_file(self.rows[m]))
         {
             self.mark = Some(m);
+            self.visual = visual;
         }
         let new_view = if view == old_sel {
             anchored.then_some(self.sel)
@@ -1190,7 +1202,7 @@ impl State {
             && let Some(k) = self.cursor_row(diff, &path)
         {
             self.sel = k;
-            self.mark = None;
+            self.clear_mark();
         }
     }
 
@@ -1229,7 +1241,7 @@ impl State {
     }
 
     pub fn next_change(&mut self, diff: &Diff, forward: bool) {
-        self.mark = None;
+        self.clear_mark();
         self.rows(diff);
         let is_change = |row: Row| match row {
             Row::Line { file, hunk, line } => {
@@ -1251,7 +1263,7 @@ impl State {
     }
 
     pub fn next_file(&mut self, diff: &Diff, forward: bool) {
-        self.mark = None;
+        self.clear_mark();
         self.rows(diff);
         let heads = |k: &usize| matches!(self.rows[*k], Row::File(_));
         let target = if forward {
@@ -1265,7 +1277,7 @@ impl State {
     }
 
     pub fn step(&mut self, diff: &Diff, delta: isize) {
-        self.mark = None;
+        self.clear_mark();
         let len = self.rows(diff).len();
         let last = len.saturating_sub(1) as isize;
         self.sel = (self.sel as isize + delta).clamp(0, last) as usize;
@@ -1273,7 +1285,7 @@ impl State {
 
     /// Elige la fila `k` sola (clic, guion): deshace la selección de varias líneas.
     pub fn pick(&mut self, diff: &Diff, k: usize) {
-        self.mark = None;
+        self.clear_mark();
         self.sel = k.min(self.rows(diff).len().saturating_sub(1));
     }
 
@@ -1323,6 +1335,99 @@ impl State {
         self.draft = text;
     }
 
+    fn clear_mark(&mut self) {
+        self.mark = None;
+        self.visual = false;
+    }
+
+    /// Hay una selección de varias filas en marcha (con `V`, ⇧↑↓ o arrastrando).
+    pub fn has_selection(&self) -> bool {
+        self.mark.is_some()
+    }
+
+    /// `V`: empieza una selección de líneas enteras en la fila elegida.
+    pub fn visual(&mut self) {
+        self.mark = Some(self.sel);
+        self.visual = true;
+    }
+
+    /// `j`/`k`: como ↓/↑, o amplían la selección si hay una.
+    pub fn jk(&mut self, diff: &Diff, delta: isize) {
+        if self.mark.is_some() {
+            self.extend(diff, delta);
+        } else {
+            self.step(diff, delta);
+        }
+    }
+
+    /// ↑↓: mueven la fila elegida (y deshacen la selección), salvo con una empezada con `V`,
+    /// que amplían.
+    pub fn arrows(&mut self, diff: &Diff, delta: isize) {
+        if self.visual && self.mark.is_some() {
+            self.extend(diff, delta);
+        } else {
+            self.step(diff, delta);
+        }
+    }
+
+    /// ⇧clic en la fila `k`: amplía la selección desde la fila elegida hasta ella.
+    pub fn extend_to(&mut self, diff: &Diff, k: usize) {
+        self.extend(diff, k as isize - self.sel as isize);
+    }
+
+    /// Arrastrar el puntero desde la fila `from` hasta la `to`: elige las filas entre medias
+    /// (sin salir del archivo de `from`).
+    pub fn drag_select(&mut self, diff: &Diff, from: usize, to: usize) {
+        self.pick(diff, from);
+        if to != self.sel {
+            self.extend_to(diff, to);
+        }
+    }
+
+    /// Esc: primero quita la selección; sin ella, devuelve el teclado a la terminal (y,
+    /// ampliado, vuelve a su hueco).
+    pub fn escape(&mut self) {
+        if self.mark.is_some() {
+            self.clear_mark();
+        } else {
+            self.focus = false;
+            self.full = false;
+        }
+    }
+
+    /// ⌘E: el teclado pasa del panel a la terminal o al revés; al dejarlo, ampliado vuelve a
+    /// su hueco, como con Esc.
+    pub fn toggle_focus(&mut self) {
+        self.focus = !self.focus;
+        if !self.focus {
+            self.full = false;
+        }
+    }
+
+    /// `y` o ⌘C: el código de las filas elegidas (sin marcas ni números; las cabeceras y los
+    /// tramos plegados no aportan nada), unido con `\n`, y cuántas líneas son. Deshace la
+    /// selección. Sin líneas que copiar, `None`.
+    pub fn yank(&mut self, diff: &Diff) -> Option<(String, usize)> {
+        let (a, b) = self.selection();
+        let picked: Vec<Row> = self.rows(diff).get(a..=b)?.to_vec();
+        let lines: Vec<String> = picked
+            .into_iter()
+            .filter_map(|r| self.row_text(diff, r))
+            .collect();
+        // Como en vim: la elegida pasa a ser la primera de la selección.
+        if self.mark.is_some() {
+            self.clear_mark();
+            self.sel = a;
+        }
+        (!lines.is_empty()).then(|| (lines.join("\n"), lines.len()))
+    }
+
+    /// Texto de la línea del cursor de edición, para ⌘C/⌘X sin nada elegido.
+    fn caret_line(&self) -> Option<String> {
+        let e = self.edits.get(self.editing.as_ref()?)?;
+        e.buf.lines().get(e.buf.cursor().line).cloned()
+    }
+
     /// Filas elegidas, de menor a mayor (una sola: las dos iguales).
     pub fn selection(&self) -> (usize, usize) {
         let m = self.mark.unwrap_or(self.sel);
@@ -1367,7 +1472,7 @@ impl State {
     /// Enter/clic sobre la fila elegida: pliega el archivo, abre o cierra un tramo,
     /// muestra un diff grande.
     pub fn toggle(&mut self, diff: &Diff) {
-        self.mark = None;
+        self.clear_mark();
         let sel = self.sel;
         let Some(&row) = self.rows(diff).get(sel) else {
             return;
@@ -1452,6 +1557,10 @@ pub enum Action {
     Save,
     /// Al guardar, el archivo (esta ruta) había cambiado en el disco: no se escribió.
     SaveConflict(String),
+    /// `y` o ⌘C copiaron estas líneas: la ventana lo dice en el pie.
+    Copied(usize),
+    /// ⌘V editando con algo que no es texto en el portapapeles (una imagen): el pie lo dice.
+    NoText,
 }
 
 /// La acción de un `try_edit`: nada si empezó a editar, o el aviso que toca.
@@ -1681,90 +1790,128 @@ fn keys(ui: &egui::Ui, state: &mut State, diff: Option<&Diff>) -> Action {
     let none = Modifiers::NONE;
     let cmd = Modifiers::COMMAND;
     let shift = Modifiers::SHIFT;
-    let (
-        file_up,
-        file_down,
-        ext_up,
-        ext_down,
-        up,
-        down,
-        next,
-        prev,
-        enter,
-        esc,
-        stage,
-        comment,
-        edit,
-    ) = ui.input_mut(|i| {
+    let k = ui.input_mut(|i| {
         // Primero con ⌘ y con ⇧: el patrón sin modificadores no mira ⇧ y se las llevaría.
         let file_up = i.consume_key(cmd, Key::ArrowUp);
         let file_down = i.consume_key(cmd, Key::ArrowDown);
         let ext_up = i.count_and_consume_key(shift, Key::ArrowUp);
         let ext_down = i.count_and_consume_key(shift, Key::ArrowDown);
-        (
+        let visual = i.consume_key(shift, Key::V);
+        // ⌘C llega ya como `Event::Copy` (`clip::translate`): es del panel, no de la terminal.
+        let before = i.events.len();
+        i.events.retain(|e| !matches!(e, egui::Event::Copy));
+        let copy = i.events.len() != before;
+        PanelKeys {
             file_up,
             file_down,
             ext_up,
             ext_down,
-            i.count_and_consume_key(none, Key::ArrowUp),
-            i.count_and_consume_key(none, Key::ArrowDown),
-            i.count_and_consume_key(none, Key::N),
-            i.count_and_consume_key(none, Key::P),
-            i.consume_key(none, Key::Enter),
-            i.consume_key(none, Key::Escape),
-            i.consume_key(none, Key::S),
-            i.consume_key(none, Key::C),
-            i.consume_key(none, Key::E),
-        )
+            visual,
+            copy,
+            up: i.count_and_consume_key(none, Key::ArrowUp),
+            down: i.count_and_consume_key(none, Key::ArrowDown),
+            j: i.count_and_consume_key(none, Key::J),
+            k: i.count_and_consume_key(none, Key::K),
+            next: i.count_and_consume_key(none, Key::N),
+            prev: i.count_and_consume_key(none, Key::P),
+            enter: i.consume_key(none, Key::Enter),
+            esc: i.consume_key(none, Key::Escape),
+            stage: i.consume_key(none, Key::S),
+            comment: i.consume_key(none, Key::C),
+            edit: i.consume_key(none, Key::E),
+            yank: i.consume_key(none, Key::Y),
+        }
     });
-    if esc {
-        // Devuelve el teclado a la terminal; ampliado, además la vuelve a enseñar.
-        state.focus = false;
-        state.full = false;
+    if k.esc {
+        // Quita la selección o, sin ella, devuelve el teclado a la terminal (ampliado,
+        // además la vuelve a enseñar).
+        state.escape();
     }
     let Some(d) = diff else {
         return Action::None;
     };
     let before = state.sel;
-    if file_up {
+    if k.file_up {
         state.next_file(d, false);
     }
-    if file_down {
+    if k.file_down {
         state.next_file(d, true);
     }
-    if up + down > 0 {
-        state.step(d, down as isize - up as isize);
+    if k.visual {
+        // `V` otra vez la deja, como en vim.
+        if state.visual && state.has_selection() {
+            state.clear_mark();
+        } else {
+            state.visual();
+        }
     }
-    if ext_up + ext_down > 0 {
-        state.extend(d, ext_down as isize - ext_up as isize);
+    if k.up + k.down > 0 {
+        state.arrows(d, k.down as isize - k.up as isize);
     }
-    for _ in 0..next {
+    if k.j + k.k > 0 {
+        state.jk(d, k.j as isize - k.k as isize);
+    }
+    if k.ext_up + k.ext_down > 0 {
+        state.extend(d, k.ext_down as isize - k.ext_up as isize);
+    }
+    for _ in 0..k.next {
         state.next_change(d, true);
     }
-    for _ in 0..prev {
+    for _ in 0..k.prev {
         state.next_change(d, false);
     }
-    if enter {
+    if k.enter {
         state.toggle(d);
     }
-    if state.sel != before || enter {
+    if state.sel != before || k.enter {
         state.follow = true;
         state.wheel = false;
     }
-    if comment && !state.rows(d).is_empty() {
+    if k.yank || k.copy {
+        return match state.yank(d) {
+            Some((text, n)) => {
+                crate::clip::copy(ui.ctx(), text);
+                Action::Copied(n)
+            }
+            None => Action::None,
+        };
+    }
+    if k.comment && !state.rows(d).is_empty() {
         return Action::OpenComment;
     }
-    if edit && !state.rows(d).is_empty() {
+    if k.edit && !state.rows(d).is_empty() {
         return refused(state.try_edit(d, None));
     }
     // ⌘S sin edición: guarda el archivo de la fila elegida si tiene cambios.
     if ui.input_mut(|i| i.consume_key(cmd, Key::S)) {
         return Action::Save;
     }
-    match state.stage_op(d).filter(|_| stage) {
+    match state.stage_op(d).filter(|_| k.stage) {
         Some(op) => Action::Stage(op),
         None => Action::None,
     }
+}
+
+/// Lo que se pulsó para el panel en esta pasada (`keys`).
+struct PanelKeys {
+    file_up: bool,
+    file_down: bool,
+    ext_up: usize,
+    ext_down: usize,
+    visual: bool,
+    copy: bool,
+    up: usize,
+    down: usize,
+    j: usize,
+    k: usize,
+    next: usize,
+    prev: usize,
+    enter: bool,
+    esc: bool,
+    stage: bool,
+    comment: bool,
+    edit: bool,
+    yank: bool,
 }
 
 /// Teclas mientras se edita: van al texto. Como en la terminal, el método de entrada manda
@@ -1797,6 +1944,23 @@ fn edit_keys(ui: &egui::Ui, state: &mut State, d: &Diff) -> Action {
         }
         let op = match ev {
             egui::Event::Text(t) | egui::Event::Paste(t) => Some(EditOp::Insert(t.clone())),
+            // ⌘C/⌘X sin nada elegido (el panel no elige caracteres): la línea del cursor
+            // entera, con su salto, como en muchos editores.
+            egui::Event::Copy | egui::Event::Cut => {
+                used[k] = true;
+                let line = state.caret_line();
+                let cut = matches!(ev, egui::Event::Cut);
+                line.and_then(|l| {
+                    crate::clip::copy(ui.ctx(), format!("{l}\n"));
+                    cut.then_some(EditOp::CutLine)
+                })
+            }
+            // Una imagen no se escribe en un archivo de texto; tampoco va a la terminal.
+            egui::Event::PasteImage(_) => {
+                used[k] = true;
+                action = Action::NoText;
+                None
+            }
             egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
                 state.preedit.clear();
                 Some(EditOp::Insert(t.clone()))
@@ -2144,6 +2308,11 @@ fn rows_ui(
     }
     let mut clicked = None;
     let mut double = None;
+    // Arrastre: fila donde empezó en esta pasada y fila bajo el puntero.
+    let mut drag_from = None;
+    let mut under = None;
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let shift = ui.input(|i| i.modifiers.shift);
     // Fila del cursor de edición y cuánto se desplazó su texto (para los clics en ella).
     let mut caret_row = None;
     // El campo se dibuja con lo escrito fuera de `state` (la lista lo toma prestado).
@@ -2183,8 +2352,18 @@ fn rows_ui(
                 let Some(&row) = state.rows(d).get(k) else {
                     continue;
                 };
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                // Con arrastre: elegir filas enteras con el puntero (y así arrastrar no
+                // desplaza la lista, que es lo que hacía la `ScrollArea` por defecto).
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), row_h),
+                    Sense::click_and_drag(),
+                );
+                if resp.drag_started() {
+                    drag_from = Some(k);
+                }
+                if pointer.is_some_and(|p| rect.y_range().contains(p.y)) {
+                    under = Some(k);
+                }
                 // Columna del texto bajo el puntero (para el cursor de edición).
                 let x = resp
                     .interact_pointer_pos()
@@ -2235,6 +2414,36 @@ fn rows_ui(
         let text = row.and_then(|r| state.row_text(d, r)).unwrap_or_default();
         col_at(&text, x, cw)
     };
+    // Arrastrar fuera de la edición elige filas enteras, desde la de partida hasta la que
+    // queda bajo el puntero (sin salir de su archivo).
+    if let Some(k) = drag_from
+        && !state.editing()
+    {
+        state.drag = Some(k);
+    }
+    if let Some(from) = state.drag {
+        if ui.input(|i| i.pointer.primary_down()) {
+            if let Some(to) = under {
+                let before = state.selection();
+                state.drag_select(d, from, to);
+                if state.selection() != before {
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else {
+            state.drag = None;
+        }
+    }
+    // ⇧clic fuera de la edición: amplía la selección hasta esa fila.
+    if let Some((k, _)) = clicked
+        && shift
+        && !state.editing()
+    {
+        state.extend_to(d, k);
+        state.wheel = false;
+        ui.ctx().request_repaint();
+        clicked = None;
+    }
     if let Some((k, x)) = clicked {
         let col = col_of(state, k, click_x(x, k, caret_row));
         // Editando, un clic en una línea del mismo archivo lleva el cursor ahí; en otra
@@ -4526,6 +4735,256 @@ mod tests {
         s.stop_edit();
         s.pick(&d, 3);
         assert_eq!(refused(s.try_edit(&d, None)), Action::CantEdit);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- Selección de líneas al estilo de vim, copiar y alternar el foco ---
+
+    /// Filas: 0 cabecera, 1 tramo (1..5), 2 «l5», 3 quitada «viejo», 4 añadida «l6», 5 «l7»,
+    /// 6 «l8»; luego b.rs: 7 cabecera, 8 tramo, 9…
+    fn para_copiar() -> Diff {
+        diff(vec![
+            file("a.rs", vec![bloque(5)]),
+            file("b.rs", vec![bloque(5)]),
+        ])
+    }
+
+    #[test]
+    fn v_y_jk_eligen_lineas_enteras() {
+        let d = para_copiar();
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 2);
+        // Sin selección, j y k mueven como ↓ y ↑.
+        s.jk(&d, 1);
+        assert_eq!(s.selection(), (3, 3));
+        s.jk(&d, -1);
+        assert_eq!(s.selection(), (2, 2));
+        // V la empieza en la fila elegida; j y k la amplían sin salir del archivo.
+        s.visual();
+        assert!(s.has_selection());
+        s.jk(&d, 2);
+        assert_eq!(s.selection(), (2, 4));
+        s.jk(&d, 10);
+        assert_eq!(s.selection(), (2, 6));
+        // Con V, también las flechas amplían.
+        s.arrows(&d, -1);
+        assert_eq!(s.selection(), (2, 5));
+        // Con una de ⇧↓, j la amplía y ↓ la deshace, como siempre.
+        s.pick(&d, 2);
+        s.extend(&d, 1);
+        s.jk(&d, 1);
+        assert_eq!(s.selection(), (2, 4));
+        s.arrows(&d, 1);
+        assert_eq!(s.selection(), (5, 5));
+    }
+
+    #[test]
+    fn y_copia_el_codigo_de_las_lineas_elegidas() {
+        let d = para_copiar();
+        let mut s = State::default();
+        s.rows(&d);
+        // Sin selección, la fila elegida.
+        s.pick(&d, 4);
+        assert_eq!(s.yank(&d), Some(("l6".to_string(), 1)));
+        // Con selección: sin marcas ni números, quitadas incluidas, unidas con \n; y la
+        // selección se deshace.
+        s.pick(&d, 2);
+        s.visual();
+        s.jk(&d, 2);
+        assert_eq!(s.yank(&d), Some(("l5\nviejo\nl6".to_string(), 3)));
+        assert!(!s.has_selection());
+        assert_eq!(s.selection(), (2, 2));
+        // La cabecera y el tramo plegado no aportan texto.
+        s.pick(&d, 0);
+        s.visual();
+        s.jk(&d, 2);
+        assert_eq!(s.yank(&d), Some(("l5".to_string(), 1)));
+        // Solo una cabecera: nada que copiar.
+        s.pick(&d, 0);
+        assert_eq!(s.yank(&d), None);
+    }
+
+    #[test]
+    fn esc_quita_la_seleccion_antes_de_volver_a_la_terminal() {
+        let d = para_copiar();
+        let mut s = State {
+            focus: true,
+            full: true,
+            ..Default::default()
+        };
+        s.rows(&d);
+        s.pick(&d, 2);
+        s.visual();
+        s.jk(&d, 1);
+        s.escape();
+        assert!(!s.has_selection());
+        assert!(s.focus && s.full);
+        s.escape();
+        assert!(!s.focus && !s.full);
+    }
+
+    #[test]
+    fn arrastrar_y_mayus_clic_eligen_filas_enteras() {
+        let d = para_copiar();
+        let mut s = State::default();
+        s.rows(&d);
+        s.drag_select(&d, 2, 5);
+        assert_eq!(s.selection(), (2, 5));
+        s.drag_select(&d, 5, 3);
+        assert_eq!(s.selection(), (3, 5));
+        // No sale del archivo de donde empezó.
+        s.drag_select(&d, 4, 9);
+        assert_eq!(s.selection(), (4, 6));
+        s.drag_select(&d, 4, 4);
+        assert_eq!(s.selection(), (4, 4));
+        assert!(!s.has_selection());
+        // ⇧clic: desde la fila elegida.
+        s.pick(&d, 2);
+        s.extend_to(&d, 5);
+        assert_eq!(s.selection(), (2, 5));
+    }
+
+    #[test]
+    fn alternar_el_foco_entre_terminal_y_panel() {
+        let mut s = State::default();
+        s.toggle_focus();
+        assert!(s.focus);
+        s.full = true;
+        // Vuelve a la terminal y, ampliado, a su hueco (como Esc).
+        s.toggle_focus();
+        assert!(!s.focus && !s.full);
+    }
+
+    /// Una pasada de egui con estos eventos: lo que devuelve `f` y los eventos que quedan.
+    fn pasada<R>(
+        events: Vec<egui::Event>,
+        f: impl FnOnce(&egui::Ui) -> R,
+    ) -> (R, Vec<egui::Event>, Vec<egui::OutputCommand>) {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut f = Some(f);
+        let mut out = None;
+        let mut left = Vec::new();
+        let mut full = ctx.run_ui(raw, |ui| {
+            if let Some(f) = f.take() {
+                out = Some(f(ui));
+                left = ui.input(|i| i.events.clone());
+            }
+        });
+        // Sin pintor: las texturas de la primera pasada no van a ninguna parte.
+        full.textures_delta.clear();
+        (out.unwrap(), left, full.platform_output.commands)
+    }
+
+    fn tecla(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn copiado(cmds: &[egui::OutputCommand]) -> Option<&str> {
+        cmds.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn y_y_cmd_c_copian_al_portapapeles_y_avisan() {
+        let d = para_copiar();
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 2);
+        let (a, _, cmds) = pasada(
+            vec![
+                tecla(Key::V, Modifiers::SHIFT),
+                tecla(Key::J, Modifiers::NONE),
+            ],
+            |ui| keys(ui, &mut s, Some(&d)),
+        );
+        assert_eq!(a, Action::None);
+        assert!(copiado(&cmds).is_none());
+        assert_eq!(s.selection(), (2, 3));
+        let (a, _, cmds) = pasada(vec![tecla(Key::Y, Modifiers::NONE)], |ui| {
+            keys(ui, &mut s, Some(&d))
+        });
+        assert_eq!(a, Action::Copied(2));
+        assert_eq!(copiado(&cmds), Some("l5\nviejo"));
+        assert!(!s.has_selection());
+        // ⌘C llega ya traducido (`clip::translate`) y no sigue hacia la terminal.
+        s.pick(&d, 4);
+        let (a, left, cmds) = pasada(vec![egui::Event::Copy], |ui| keys(ui, &mut s, Some(&d)));
+        assert_eq!(a, Action::Copied(1));
+        assert_eq!(copiado(&cmds), Some("l6"));
+        assert!(left.is_empty());
+        // Esc con selección la quita y el panel sigue con el teclado.
+        s.focus = true;
+        s.visual();
+        let _ = pasada(vec![tecla(Key::Escape, Modifiers::NONE)], |ui| {
+            keys(ui, &mut s, Some(&d))
+        });
+        assert!(s.focus && !s.has_selection());
+    }
+
+    #[test]
+    fn pegar_editando_escribe_en_el_cursor_y_no_sigue() {
+        let dir = carpeta("pegar", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, Some(2)));
+        let (_, left, _) = pasada(vec![egui::Event::Paste("A\r\nB".into())], |ui| {
+            edit_keys(ui, &mut s, &d)
+        });
+        // Nada queda para la terminal.
+        assert!(left.is_empty());
+        let r = s.rows(&d).to_vec();
+        assert_eq!(s.row_text(&d, r[4]).as_deref(), Some("l6A"));
+        assert_eq!(s.row_text(&d, r[5]).as_deref(), Some("B"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cmd_c_y_cmd_x_editando_toman_la_linea_del_cursor() {
+        let dir = carpeta("cortar", &[("a.rs", &lineas(20))]);
+        let d = en(&dir, vec![file("a.rs", vec![bloque(5)])]);
+        let mut s = State::default();
+        s.rows(&d);
+        s.pick(&d, 4);
+        assert!(s.start_edit(&d, Some(1)));
+        let (_, left, cmds) = pasada(vec![egui::Event::Copy], |ui| edit_keys(ui, &mut s, &d));
+        assert!(left.is_empty());
+        assert_eq!(copiado(&cmds), Some("l6\n"));
+        assert!(!s.has_unsaved());
+        let (_, left, cmds) = pasada(vec![egui::Event::Cut], |ui| edit_keys(ui, &mut s, &d));
+        assert!(left.is_empty());
+        assert_eq!(copiado(&cmds), Some("l6\n"));
+        assert!(s.has_unsaved());
+        // La línea 6 ya no está: tras la 5 va la 7.
+        let textos: Vec<String> = s
+            .rows(&d)
+            .to_vec()
+            .into_iter()
+            .filter_map(|r| s.row_text(&d, r))
+            .collect();
+        assert!(!textos.contains(&"l6".to_string()));
+        // Un pegado sin texto (una imagen) tampoco sigue hacia la terminal.
+        let img = egui::Event::PasteImage(Arc::new(egui::ColorImage::filled(
+            [1, 1],
+            Color32::TRANSPARENT,
+        )));
+        let (a, left, _) = pasada(vec![img], |ui| edit_keys(ui, &mut s, &d));
+        assert!(left.is_empty());
+        assert_eq!(a, Action::NoText);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
