@@ -173,8 +173,6 @@ pub enum Cmd {
     Clear,
     RenameTab,
     Restart,
-    /// ⌘Q: sale, preguntando antes si hay cambios sin guardar en el panel de cambios.
-    Quit,
     History,
     GoTab(usize),
 }
@@ -698,9 +696,10 @@ impl App {
                     system(m.show_all, sel!(unhideAllApplications:), ""),
                     Entry::Separator,
                     cmd(m.restart, Cmd::Restart),
-                    // Orden propia y no `terminate:`: antes de salir pregunta si hay
-                    // cambios sin guardar en el panel de cambios de alguna pestaña.
-                    Entry::item(m.quit, Action::Cmd(Cmd::Quit), fixed("cmd+q")),
+                    // Con cambios sin guardar en el panel, `terminate:` espera a la
+                    // pregunta (`macos::install_quit_guard`), venga de aquí, del Dock o de
+                    // cerrar sesión.
+                    system(m.quit, sel!(terminate:), "cmd+q"),
                 ],
             },
             Menu {
@@ -1490,8 +1489,46 @@ impl App {
             eprintln!("guion: pregunta {q:?}");
         }
         self.w.overlay = overlay::Overlay::Ask { q, then, sel: 0 };
-        self.w.ctx.request_repaint();
+        self.show_question();
         false
+    }
+
+    /// La pregunta recién abierta se ve: su ventana sale del Dock y pasa al frente (salir
+    /// desde el Dock la abre con la app en segundo plano). Con el guion, nunca al frente
+    /// (regla 7).
+    fn show_question(&mut self) {
+        let ctx = self.w.ctx.clone();
+        if self.script.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Un aviso del pie para la pestaña `id` que tiene que verse: la elige (en su ventana) y,
+    /// sin guion, trae esa ventana al frente.
+    fn notice_on_tab(&mut self, id: u64, text: String) {
+        let win = self
+            .parked
+            .iter()
+            .find(|(_, w)| w.sessions.iter().any(|s| s.id == id))
+            .map(|(win, _)| *win)
+            .or(self.cur);
+        let back = self.cur;
+        if let Some(win) = win {
+            self.enter(win);
+        }
+        if let Some(i) = self.w.sessions.iter().position(|s| s.id == id) {
+            self.select(i);
+        }
+        self.diff_notice(id, text, 4);
+        if self.script.is_none() {
+            self.w.ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        self.w.ctx.request_repaint();
+        if let Some(back) = back {
+            self.enter(back);
+        }
     }
 
     /// Las pestañas a las que afecta lo que se estaba haciendo al preguntar.
@@ -1507,8 +1544,9 @@ impl App {
         }
     }
 
-    /// ⌘Q (o reiniciar con la versión nueva): pregunta si hay cambios sin guardar en
-    /// cualquier pestaña de cualquier ventana; si no, sale como antes.
+    /// Salir (`terminate:` cancelado por `macos::install_quit_guard`, el paso `quit`) o
+    /// reiniciar con la versión nueva: pregunta si hay cambios sin guardar en cualquier
+    /// pestaña de cualquier ventana; si no, sale.
     fn quit(&mut self, restart: bool) {
         let then = overlay::Then::Quit { restart };
         let ids = self.then_ids(then);
@@ -1544,9 +1582,11 @@ impl App {
             diff_view::Outcome::Stop => {}
             diff_view::Outcome::Ask(q) => {
                 self.w.overlay = overlay::Overlay::Ask { q, then, sel: 0 };
+                self.show_question();
             }
+            // El cierre se detiene; el aviso, en el panel de esa pestaña, a la vista.
             diff_view::Outcome::Failed(tab, e) => {
-                self.diff_notice(tab, (i18n::t().chrome.diff_save_failed)(&e), 4);
+                self.notice_on_tab(tab, (i18n::t().chrome.diff_save_failed)(&e));
             }
         }
         ctx.request_repaint();
@@ -1568,12 +1608,7 @@ impl App {
             // Vuelve a pasar por `close_requested` en `logic`, que ya no pregunta.
             Then::CloseWindow => self.w.ctx.send_viewport_cmd(ViewportCommand::Close),
             Then::Quit { restart: true } => self.restart(),
-            // El guion cierra las ventanas (como hacía `quit`); si no, como «Salir» de macOS.
-            Then::Quit { restart: false } if self.script.is_some() => {
-                for w in self.windows() {
-                    w.ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
+            // Como «Salir» de macOS, ya sin preguntar (y diferido: ver `macos::terminate`).
             Then::Quit { restart: false } => macos::terminate(),
         }
     }
@@ -1814,7 +1849,7 @@ impl App {
             then: overlay::Then::Save(tab),
             sel: 0,
         };
-        self.w.ctx.request_repaint();
+        self.show_question();
     }
 
     /// Aviso en el pie del panel de cambios de la pestaña `tab` durante `secs` segundos.
@@ -2295,7 +2330,6 @@ impl App {
                 );
             }
             Cmd::Restart => self.quit(true),
-            Cmd::Quit => self.quit(false),
             Cmd::History => {
                 if matches!(self.w.overlay, overlay::Overlay::History { .. }) {
                     self.cancel_overlay();
@@ -3662,6 +3696,8 @@ impl shell::App for App {
     }
 
     fn window_opened(&mut self, win: WindowId, ctx: &egui::Context) {
+        // La clase del delegado de winit ya está registrada (el bucle existe).
+        macos::install_quit_guard();
         ctx.set_theme(egui::Theme::Dark);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         install_fonts(ctx, &self.cfg);
@@ -3833,6 +3869,8 @@ impl shell::App for App {
 
     fn logic(&mut self, win: WindowId, ctx: &egui::Context) {
         self.enter(win);
+        // «Salir» (⌘Q, el Dock, cerrar sesión) mira esto antes de dejar salir.
+        macos::set_unsaved(self.diff_tabs.values().any(|st| st.has_unsaved()));
         // Cerrar la ventana (botón rojo, ⌘⇧W, el guion) con cambios sin guardar en alguna de
         // sus pestañas: se cancela el cierre y se pregunta. Tras «Guardar» o «Descartar» la
         // pregunta vuelve a pedir el cierre, que ya pasa.
@@ -3862,6 +3900,10 @@ impl shell::App for App {
 
         if front {
             self.run_script(ctx);
+            // Se pidió salir con cambios sin guardar: `terminate:` se canceló; se pregunta.
+            if macos::take_quit_request() {
+                self.quit(false);
+            }
         }
         self.check_update(ctx);
 
@@ -3945,17 +3987,20 @@ impl shell::App for App {
 
         let before = self.w.sessions.len();
         let active_id = self.w.sessions.get(self.w.active).map(|s| s.id);
+        // Una pestaña cuyo shell terminó se cierra, salvo si su panel tiene cambios sin
+        // guardar: se queda (con un aviso en el pie) hasta que se guarden o descarten, o
+        // hasta cerrarla, que pregunta.
         let exited: Vec<u64> = self
             .w
             .sessions
             .iter()
-            .filter(|s| s.exited)
+            .filter(|s| s.exited && !diff_view::keeps_tab(&self.diff_tabs, s.id))
             .map(|s| s.id)
             .collect();
-        for id in exited {
+        for &id in &exited {
             self.diff_forget(id);
         }
-        self.w.sessions.retain(|s| !s.exited);
+        self.w.sessions.retain(|s| !exited.contains(&s.id));
         if self.w.sessions.len() != before {
             self.w.active = active_id
                 .and_then(|id| self.w.sessions.iter().position(|s| s.id == id))
@@ -4214,7 +4259,16 @@ impl shell::App for App {
                 self.w.diff_note = None;
                 None
             }
-        };
+        }
+        // El shell de la pestaña terminó y se queda por sus cambios sin guardar: lo dice el
+        // pie mientras no haya otro aviso.
+        .or_else(|| {
+            self.w
+                .sessions
+                .get(self.w.active)
+                .filter(|s| s.exited)
+                .map(|_| i18n::t().chrome.diff_shell_exited.to_string())
+        });
         let diff_loaded = if self.diff_open() {
             Some(self.diff_poll(&ctx))
         } else {

@@ -572,6 +572,12 @@ impl State {
             .is_some_and(|e| e.buf.dirty())
     }
 
+    /// Algún archivo con cambios sin guardar (sin ordenar ni copiar rutas: se mira en cada
+    /// pasada para «Salir»).
+    pub fn has_unsaved(&self) -> bool {
+        self.edits.values().any(|e| e.buf.dirty())
+    }
+
     /// Rutas absolutas con cambios sin guardar, de cualquier carpeta.
     pub fn unsaved(&self) -> Vec<String> {
         let mut v: Vec<String> = self
@@ -1441,6 +1447,12 @@ fn unsaved_in(tabs: &HashMap<u64, State>, ids: &[u64]) -> Vec<(u64, String)> {
         .filter_map(|id| Some((*id, tabs.get(id)?)))
         .flat_map(|(id, st)| st.unsaved().into_iter().map(move |p| (id, p)))
         .collect()
+}
+
+/// La pestaña `id`, cuyo shell terminó, se queda abierta: su panel tiene cambios sin guardar
+/// (cerrarla pregunta, y en cuanto no quede nada sin guardar se cierra sola).
+pub fn keeps_tab(tabs: &HashMap<u64, State>, id: u64) -> bool {
+    tabs.get(&id).is_some_and(State::has_unsaved)
 }
 
 /// Antes de cerrar el panel, una pestaña o una ventana, o de salir, con las pestañas `ids`:
@@ -4256,6 +4268,19 @@ mod tests {
         );
         assert_eq!(r, Outcome::Go);
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "otro\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn shell_terminado_con_cambios_se_queda() {
+        let (dir, mut tabs) = pestanas("shell", false);
+        assert!(keeps_tab(&tabs, 1));
+        // Sin cambios, o sin panel, se cierra como siempre.
+        assert!(!keeps_tab(&tabs, 2));
+        assert!(!keeps_tab(&tabs, 3));
+        // Guardado (o descartado) ya no la retiene.
+        assert!(tabs.get_mut(&1).unwrap().save_all(false).is_empty());
+        assert!(!keeps_tab(&tabs, 1));
         std::fs::remove_dir_all(&dir).ok();
     }
 

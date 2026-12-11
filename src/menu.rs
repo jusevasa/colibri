@@ -276,8 +276,19 @@ pub fn take() -> Vec<Action> {
     std::mem::take(&mut *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+unsafe extern "C" {
+    static _dispatch_main_q: std::ffi::c_void;
+    fn dispatch_async_f(
+        queue: *const std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
+}
+
 /// Elige la entrada con ese título como si se hiciera clic en ella (para el guion).
-/// Devuelve false si no hay ninguna. Hilo principal.
+/// Devuelve false si no hay ninguna. Hilo principal. Como un clic de verdad, la acción corre
+/// fuera de la pasada de winit (en la cola principal, a la vuelta siguiente del bucle): dentro,
+/// «Salir» (`terminate:`) entraría en el manejador de winit ocupado y abortaría.
 pub fn perform(title: &str) -> bool {
     let place = BUILT
         .lock()
@@ -289,8 +300,13 @@ pub fn perform(title: &str) -> bool {
     let Some((menu, index)) = place else {
         return false;
     };
-    unsafe {
-        let _: () = msg_send![menu as *mut AnyObject, performActionForItemAtIndex: index];
+    extern "C" fn run(context: *mut std::ffi::c_void) {
+        let (menu, index) = *unsafe { Box::from_raw(context as *mut (usize, isize)) };
+        unsafe {
+            let _: () = msg_send![menu as *mut AnyObject, performActionForItemAtIndex: index];
+        }
     }
+    let context = Box::into_raw(Box::new((menu, index))) as *mut std::ffi::c_void;
+    unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, run) };
     true
 }
