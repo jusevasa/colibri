@@ -16,6 +16,7 @@
 - **Varias ventanas.** Arrastra pestañas entre ellas o fuera para abrir una nueva; `⌘⇧T` reabre lo último que cerraste.
 - **Retomar conversaciones.** Al reabrir Colibrí, donde corría Claude Code te ofrece retomar justo esa conversación.
 - **Integración con zsh.** Carpeta, rama y archivos cambiados en el prompt como botones, comandos que fallaron marcados con su código y su duración, selección con Shift dentro del comando, historial con `↑`, sugerencias de rutas y de ramas de git con Tab (con un panel de detalles), y las rutas del comando de otro color. Un clic abre los enlaces web.
+- **Panel de cambios** (`⌘⇧D`). Lo que cambió en el repositorio de la pestaña desde el último commit, archivo por archivo, con los archivos nuevos incluidos; se pone al día mientras el agente escribe. Se recorre con el teclado (`n`/`p` de cambio en cambio), se amplía a toda la ventana y también se abre con un clic en la caja de cambios del prompt.
 - **Puertos y procesos.** Paneles para ver qué escucha en cada puerto y qué consume memoria, y detenerlo.
 - **Enlaces y rutas** con `⌘` + clic (las rutas se abren en tu editor) o con clic derecho para copiarlos, carpetas desde Finder y archivos soltados sobre la ventana.
 - **Ligera.** Pintor propio en Metal, repinta solo cuando algo cambia y comprime el historial de cada pestaña.
@@ -75,6 +76,7 @@ Cuando el ejecutable cambia en disco (tras `brew upgrade` o al recompilar), apar
 | `⌘J` | Ir al agente que terminó |
 | `⌘⇧A` / `⌘⇧F` | Panel de agentes / buscar agentes |
 | `⌘⇧P` / `⌘⇧M` | Puertos / procesos |
+| `⌘⇧D` | Panel de cambios |
 | `⌃⌥⌘J` | Desde cualquier app: traer Colibrí y saltar al agente que terminó |
 
 Todos los atajos se cambian en `~/.config/colibri/config.toml` (`⌘⇧,` lo abre). El archivo se recarga solo al guardarlo.
