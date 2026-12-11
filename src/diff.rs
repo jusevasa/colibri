@@ -699,6 +699,9 @@ fn raw_diff(root: &Path, extra: &[&str], paths: &[&str]) -> RawDiff {
     args.extend_from_slice(extra);
     args.extend_from_slice(&[
         "-U0",
+        // Sin emparejar renombres/copias: depende de qué rutas se pasen, y `load` (todo el
+        // repo) y `fresh` (solo las rutas) tienen que ver exactamente lo mismo.
+        "--no-renames",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -1578,6 +1581,45 @@ index 1111111..2222222 100644
             path: ruta.into(),
             hunks: hunks.to_vec(),
         }
+    }
+
+    /// `git mv q.txt p.txt` y reescribir `p.txt` casi entero: la vista ve Added + Deleted y el
+    /// índice (sin `--no-renames`) vería un renombrado: `s` daba siempre «índice cambió».
+    fn renombrado_y_reescrito(config: Option<(&str, &str)>) {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        if let Some((k, v)) = config {
+            run(&dir, &["config", k, v]);
+        }
+        std::fs::write(dir.join("q.txt"), lineas(20)).unwrap();
+        commit_all(&dir);
+        run(&dir, &["mv", "q.txt", "p.txt"]);
+        let nuevo: String = (1..=20).map(|i| format!("otra{i}\n")).collect();
+        std::fs::write(dir.join("p.txt"), nuevo).unwrap();
+        // `git mv` ya dejó `q.txt` borrado en el índice (preparado entero), así que `s` sobre
+        // él lo quita: lo que cuenta es que ninguno dé `Stale`.
+        let d = load(&dir).unwrap();
+        apply_stage(&dir, archivo(&d, "p.txt"), &op("p.txt", &[])).unwrap();
+        let estado = salida(&dir, &["diff", "--cached", "--no-renames", "--name-status"]);
+        assert!(
+            estado.contains("D\tq.txt") && estado.contains("A\tp.txt"),
+            "{estado}"
+        );
+        assert!(salida(&dir, &["diff", "--name-only", "p.txt"]).is_empty());
+        let d = load(&dir).unwrap();
+        apply_stage(&dir, archivo(&d, "q.txt"), &op("q.txt", &[])).unwrap();
+        let estado = salida(&dir, &["diff", "--cached", "--no-renames", "--name-status"]);
+        assert_eq!(estado.trim(), "A\tp.txt", "{estado}");
+    }
+
+    #[test]
+    fn renombrado_y_reescrito_se_prepara() {
+        renombrado_y_reescrito(None);
+    }
+
+    #[test]
+    fn renombrado_y_reescrito_con_copias_se_prepara() {
+        renombrado_y_reescrito(Some(("diff.renames", "copies")));
     }
 
     #[test]
