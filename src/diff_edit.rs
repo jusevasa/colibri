@@ -4,7 +4,7 @@
 //! que no pisa lo que otro (el agente) haya escrito entretanto. Puro: sin interfaz.
 
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -17,7 +17,8 @@ pub struct Cursor {
 }
 
 /// Huella del archivo en el disco (tamaño y fecha de modificación) al leerlo o guardarlo:
-/// si al guardar no coincide, otro lo cambió.
+/// si al guardar no coincide, otro lo cambió. El `Buffer` compara además el inodo, para
+/// notar también un archivo sustituido por otro del mismo tamaño y fecha.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub len: u64,
@@ -50,13 +51,16 @@ enum Kind {
     Other,
 }
 
+/// Una línea al editarla: texto, línea del disco de la que viene y si acaba en CRLF.
+type Row = (String, Option<u32>, bool);
+
 /// Un paso de deshacer: ahora mismo `len` líneas desde `start` ocupan el sitio de `old`
-/// (con sus orígenes). Deshacer las cambia por `old`, y lo quitado es el paso de rehacer.
+/// (con sus orígenes y finales). Deshacer las cambia por `old`, y lo quitado es el paso de
+/// rehacer.
 struct Step {
     start: usize,
     len: usize,
-    old: Vec<String>,
-    old_origin: Vec<Option<u32>>,
+    old: Vec<Row>,
     before: Cursor,
     after: Cursor,
 }
@@ -69,13 +73,21 @@ pub struct Buffer {
     /// en la columna 0, en la de abajo, que se lleva el texto); unir dos deja el de la primera.
     /// Así el mapa con las líneas del diff sigue exacto se edite donde se edite.
     origin: Vec<Option<u32>>,
-    /// Las líneas tal como están en el disco (al abrir o tras el último guardado).
+    /// Por cada línea, si acaba en CRLF (si no, en LF). Cada línea conserva el suyo, así que
+    /// en un archivo con finales mezclados `git diff` solo enseña lo editado. Al partir, las
+    /// dos mitades se quedan con el de la línea partida; al unir, con el de la de abajo. Para
+    /// la última línea sin salto final vale el de la mayoría (por si se parte o se le añade).
+    crlf: Vec<bool>,
+    /// Las líneas y sus finales tal como están en el disco (al abrir o tras el último guardado).
     disk: Vec<String>,
-    crlf: bool,
+    disk_crlf: Vec<bool>,
     final_newline: bool,
     /// Permisos al abrir, para recrear el archivo si lo borraron y se fuerza el guardado.
     mode: u32,
     stamp: Stamp,
+    /// Inodo al abrir o guardar: otro archivo renombrado encima lo cambia aunque coincidan
+    /// tamaño y fecha.
+    ino: u64,
     cursor: Cursor,
     undo: Vec<Step>,
     redo: Vec<Step>,
@@ -83,11 +95,10 @@ pub struct Buffer {
     open: Option<Kind>,
 }
 
-/// Parte el texto en líneas. Devuelve también si los finales son CRLF y si hay salto final.
-/// Con finales mezclados manda la mayoría: con CRLF se quita el `\r` de las que lo traen y al
-/// guardar todas salen con CRLF; con LF el `\r` suelto se queda como parte del texto de su
-/// línea, así que se guarda tal cual.
-fn split(text: &str) -> (Vec<String>, bool, bool) {
+/// Parte el texto en líneas con el final de cada una (`true` = CRLF) y si hay salto final.
+/// Solo un `\r` justo antes de un `\n` es final de línea; uno suelto es parte del texto. La
+/// última línea sin salto final se queda con el final de la mayoría.
+fn split(text: &str) -> (Vec<String>, Vec<bool>, bool) {
     let mut parts: Vec<&str> = text.split('\n').collect();
     let final_newline = text.ends_with('\n');
     if final_newline {
@@ -100,20 +111,25 @@ fn split(text: &str) -> (Vec<String>, bool, bool) {
         parts.len() - 1
     };
     let with_cr = parts[..ended].iter().filter(|p| p.ends_with('\r')).count();
-    let crlf = with_cr * 2 > ended;
-    let lines = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| match p.strip_suffix('\r') {
-            Some(s) if crlf && i < ended => s.to_string(),
-            _ => p.to_string(),
-        })
-        .collect::<Vec<_>>();
-    let lines = if lines.is_empty() {
-        vec![String::new()]
-    } else {
-        lines
-    };
+    let majority = with_cr * 2 > ended;
+    let mut lines = Vec::with_capacity(parts.len());
+    let mut crlf = Vec::with_capacity(parts.len());
+    for (i, p) in parts.iter().enumerate() {
+        match p.strip_suffix('\r') {
+            Some(s) if i < ended => {
+                lines.push(s.to_string());
+                crlf.push(true);
+            }
+            _ => {
+                lines.push(p.to_string());
+                crlf.push(i >= ended && majority);
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+        crlf.push(majority);
+    }
     (lines, crlf, final_newline)
 }
 
@@ -137,7 +153,11 @@ impl Buffer {
                 "no es un archivo normal",
             ));
         }
-        let mut file = std::fs::File::open(path)?;
+        // O_NOFOLLOW: si entre la comprobación y abrir alguien pone un enlace, falla.
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
         // La huella se toma antes de leer: si alguien escribe entre medias, al guardar no
         // coincidirá y se preguntará, que es lo seguro.
         let meta = file.metadata()?;
@@ -150,11 +170,13 @@ impl Buffer {
             path: path.to_path_buf(),
             origin: (1..=lines.len() as u32).map(Some).collect(),
             disk: lines.clone(),
+            disk_crlf: crlf.clone(),
             lines,
             crlf,
             final_newline,
             mode: meta.permissions().mode() & 0o7777,
             stamp: Stamp::of(&meta),
+            ino: meta.ino(),
             cursor: Cursor { line: 0, col: 0 },
             undo: Vec::new(),
             redo: Vec::new(),
@@ -178,6 +200,12 @@ impl Buffer {
         }
     }
 
+    fn rows(&self, range: std::ops::Range<usize>) -> Vec<Row> {
+        range
+            .map(|i| (self.lines[i].clone(), self.origin[i], self.crlf[i]))
+            .collect()
+    }
+
     /// Lleva el cursor a `c`, recortado a las líneas y a la longitud de la línea. Cierra el
     /// paso de deshacer en curso.
     pub fn set_cursor(&mut self, c: Cursor) {
@@ -185,9 +213,11 @@ impl Buffer {
         self.open = None;
     }
 
-    /// Escribe `text` en el cursor; cada '\n' parte la línea. Un solo carácter se suma al
+    /// Escribe `text` en el cursor; cada salto de línea (`\n`, `\r\n` o `\r` suelto, como al
+    /// pegar texto de Windows o del Mac clásico) parte la línea. Un solo carácter se suma al
     /// paso de escritura en curso; varios (un pegado) o un salto de línea son un paso aparte.
     pub fn insert(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if text.is_empty() {
             return;
         }
@@ -197,18 +227,20 @@ impl Buffer {
         let (head, tail) = line.split_at(at);
         let pieces: Vec<&str> = text.split('\n').collect();
         let last = pieces.len() - 1;
-        let mut new: Vec<String> = pieces.iter().map(|p| p.to_string()).collect();
-        new[0].insert_str(0, head);
-        let col = chars(&new[last]);
-        new[last].push_str(tail);
+        let mut texts: Vec<String> = pieces.iter().map(|p| p.to_string()).collect();
+        texts[0].insert_str(0, head);
+        let col = chars(&texts[last]);
+        texts[last].push_str(tail);
         let origin = self.origin[c.line];
-        let mut origins = vec![None; new.len()];
+        // Los saltos nuevos llevan el final de la línea partida.
+        let crlf = self.crlf[c.line];
         // Partida en la columna 0: el texto de la línea del disco baja con la última pieza.
-        if last > 0 && c.col == 0 {
-            origins[last] = origin;
-        } else {
-            origins[0] = origin;
-        }
+        let keeper = if last > 0 && c.col == 0 { last } else { 0 };
+        let new = texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (t, (i == keeper).then_some(origin).flatten(), crlf))
+            .collect();
         let kind = if last == 0 && text.chars().count() == 1 {
             Kind::Type
         } else {
@@ -218,7 +250,7 @@ impl Buffer {
             line: c.line + last,
             col,
         };
-        self.edit(kind, c.line, 1, new, origins, c, after);
+        self.edit(kind, c.line, 1, new, after);
     }
 
     /// Borra el carácter antes del cursor; al principio de una línea la une con la anterior.
@@ -232,10 +264,10 @@ impl Buffer {
                 line: c.line,
                 col: c.col - 1,
             };
-            let origin = vec![self.origin[c.line]];
-            self.edit(Kind::Erase, c.line, 1, vec![text], origin, c, after);
+            let new = vec![(text, self.origin[c.line], self.crlf[c.line])];
+            self.edit(Kind::Erase, c.line, 1, new, after);
         } else if c.line > 0 {
-            self.join(c.line - 1, c);
+            self.join(c.line - 1);
         }
     }
 
@@ -247,86 +279,92 @@ impl Buffer {
             let mut text = text.clone();
             let at = byte_at(&text, c.col);
             text.remove(at);
-            let origin = vec![self.origin[c.line]];
-            self.edit(Kind::Erase, c.line, 1, vec![text], origin, c, c);
+            let new = vec![(text, self.origin[c.line], self.crlf[c.line])];
+            self.edit(Kind::Erase, c.line, 1, new, c);
         } else if c.line + 1 < self.lines.len() {
-            self.join(c.line, c);
+            self.join(c.line);
         }
     }
 
-    /// Une la línea `top + 1` al final de `top`; la unida pierde su origen.
-    fn join(&mut self, top: usize, c: Cursor) {
+    /// Une la línea `top + 1` al final de `top`: la unida pierde su origen y la que queda se
+    /// lleva el final de línea de la de abajo (el que de verdad cierra el texto unido).
+    fn join(&mut self, top: usize) {
         let col = chars(&self.lines[top]);
         let text = format!("{}{}", self.lines[top], self.lines[top + 1]);
-        let origin = vec![self.origin[top]];
+        let new = vec![(text, self.origin[top], self.crlf[top + 1])];
         let after = Cursor { line: top, col };
-        self.edit(Kind::Erase, top, 2, vec![text], origin, c, after);
+        self.edit(Kind::Erase, top, 2, new, after);
     }
 
     /// Cambia `n` líneas desde `at` por `new` y lo apunta para deshacer: si el paso abierto
-    /// es del mismo tipo, se suma a él (su tramo crece hasta cubrir los dos).
-    #[expect(clippy::too_many_arguments, reason = "cada dato del cambio va aparte")]
-    fn edit(
-        &mut self,
-        kind: Kind,
-        at: usize,
-        n: usize,
-        new: Vec<String>,
-        origins: Vec<Option<u32>>,
-        before: Cursor,
-        after: Cursor,
-    ) {
+    /// es del mismo tipo, se suma a él (su tramo crece hasta cubrir los dos). El cursor de
+    /// antes es el actual.
+    fn edit(&mut self, kind: Kind, at: usize, n: usize, new: Vec<Row>, after: Cursor) {
+        let before = self.clamp(self.cursor);
         self.redo.clear();
         let m = new.len();
-        match self.undo.last_mut() {
-            Some(step) if kind != Kind::Other && self.open == Some(kind) => {
+        let open = self.open == Some(kind) && kind != Kind::Other;
+        match self.undo.last() {
+            Some(step) if open => {
                 // Lo que queda fuera del tramo del paso aún no se ha tocado en este paso, así
                 // que lo que hay ahora es lo que había antes.
                 let (s, e) = (step.start, step.start + step.len);
                 let (ns, ne) = (s.min(at), e.max(at + n));
-                let mut old = self.lines[ns..s].to_vec();
-                let mut old_origin = self.origin[ns..s].to_vec();
+                let mut old = self.rows(ns..s);
+                let suffix = self.rows(e..ne);
+                let step = self.undo.last_mut().expect("hay paso abierto");
                 old.append(&mut step.old);
-                old_origin.append(&mut step.old_origin);
-                old.extend_from_slice(&self.lines[e..ne]);
-                old_origin.extend_from_slice(&self.origin[e..ne]);
+                old.extend(suffix);
                 step.old = old;
-                step.old_origin = old_origin;
                 step.start = ns;
                 step.len = ne - ns - n + m;
                 step.after = after;
             }
-            _ => self.undo.push(Step {
-                start: at,
-                len: m,
-                old: self.lines[at..at + n].to_vec(),
-                old_origin: self.origin[at..at + n].to_vec(),
-                before,
-                after,
-            }),
+            _ => {
+                let old = self.rows(at..at + n);
+                self.undo.push(Step {
+                    start: at,
+                    len: m,
+                    old,
+                    before,
+                    after,
+                });
+            }
         }
-        self.lines.splice(at..at + n, new);
-        self.origin.splice(at..at + n, origins);
+        self.put(at..at + n, new);
         self.cursor = after;
         self.open = (kind != Kind::Other).then_some(kind);
     }
 
+    /// Cambia las líneas de `range` por `rows` y devuelve las quitadas.
+    fn put(&mut self, range: std::ops::Range<usize>, rows: Vec<Row>) -> Vec<Row> {
+        let old = self.rows(range.clone());
+        let mut texts = Vec::with_capacity(rows.len());
+        let mut origins = Vec::with_capacity(rows.len());
+        let mut crlfs = Vec::with_capacity(rows.len());
+        for (t, o, c) in rows {
+            texts.push(t);
+            origins.push(o);
+            crlfs.push(c);
+        }
+        self.lines.splice(range.clone(), texts);
+        self.origin.splice(range.clone(), origins);
+        self.crlf.splice(range, crlfs);
+        old
+    }
+
     /// Aplica `step` y devuelve el paso contrario.
     fn swap(&mut self, step: Step) -> Step {
-        let range = step.start..step.start + step.len;
         let len = step.old.len();
-        let old = self.lines.splice(range.clone(), step.old).collect();
-        let old_origin = self.origin.splice(range, step.old_origin).collect();
+        let old = self.put(step.start..step.start + step.len, step.old);
         Step {
             start: step.start,
             len,
             old,
-            old_origin,
             before: step.before,
             after: step.after,
         }
     }
-
     pub fn left(&mut self) {
         let c = self.clamp(self.cursor);
         let c = if c.col > 0 {
@@ -401,15 +439,20 @@ impl Buffer {
         true
     }
 
-    /// Si el texto es distinto del que hay en el disco (el leído o el último guardado).
+    /// Si el texto (o algún final de línea) es distinto del que hay en el disco (el leído o
+    /// el último guardado).
     pub fn dirty(&self) -> bool {
-        self.lines != self.disk
+        self.lines != self.disk || self.crlf != self.disk_crlf
     }
 
     /// Si la línea `line` del `Buffer` es nueva o su texto ya no es el de su línea del disco.
     pub fn touched(&self, line: usize) -> bool {
         match self.origin.get(line) {
-            Some(Some(n)) => self.disk.get(*n as usize - 1) != self.lines.get(line),
+            Some(Some(n)) => {
+                let i = *n as usize - 1;
+                self.disk.get(i) != self.lines.get(line)
+                    || self.disk_crlf.get(i) != self.crlf.get(line)
+            }
             Some(None) => true,
             None => false,
         }
@@ -459,12 +502,20 @@ impl Buffer {
     ///
     /// Tras guardar, lo guardado pasa a ser el original: `dirty` es falso, ninguna línea sale
     /// tocada, el mapa con el disco empieza de nuevo y el historial de deshacer se vacía (sus
-    /// pasos hablan de las líneas del disco anterior, que el diff ya no enseña).
+    /// pasos hablan de las líneas del disco anterior, que el diff ya no enseña). Sin cambios y
+    /// sin forzar no hace nada. Un archivo sin ningún permiso de escritura no se toca.
+    ///
+    /// Queda una carrera que no se puede cerrar: si otro escribe entre la comprobación de la
+    /// huella y el `rename`, su escritura se pierde. La ventana es de milisegundos (escribir
+    /// y sincronizar el temporal); macOS no tiene un `rename` condicional que la evite.
     pub fn save(&mut self, force: bool) -> Result<(), SaveError> {
+        if !force && !self.dirty() {
+            return Ok(());
+        }
         let now = std::fs::symlink_metadata(&self.path);
         let mode = match &now {
             Ok(meta) => {
-                if !force && Stamp::of(meta) != self.stamp {
+                if !force && (Stamp::of(meta) != self.stamp || meta.ino() != self.ino) {
                     return Err(SaveError::Changed);
                 }
                 meta.permissions().mode() & 0o7777
@@ -477,10 +528,16 @@ impl Buffer {
             }
             Err(e) => return Err(SaveError::Io(e.to_string())),
         };
-        let eol = if self.crlf { "\r\n" } else { "\n" };
-        let mut text = self.lines.join(eol);
-        if self.final_newline {
-            text.push_str(eol);
+        if mode & 0o222 == 0 {
+            return Err(SaveError::Io("el archivo es de solo lectura".to_string()));
+        }
+        let mut text = String::new();
+        let last = self.lines.len() - 1;
+        for (i, (line, crlf)) in self.lines.iter().zip(&self.crlf).enumerate() {
+            text.push_str(line);
+            if i < last || self.final_newline {
+                text.push_str(if *crlf { "\r\n" } else { "\n" });
+            }
         }
         let dir = self.path.parent().unwrap_or(Path::new("."));
         let name = self
@@ -489,13 +546,33 @@ impl Buffer {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let tmp = dir.join(format!(".{name}.colibri-{}", std::process::id()));
+        // `create_new` no sigue enlaces ni reutiliza nada: si ya hay algo con ese nombre (un
+        // resto de un guardado que se cortó, o un enlace puesto ahí), se quita una vez y se
+        // vuelve a intentar. `remove_file` quita el enlace, no aquello a lo que apunta.
+        let create = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+        };
+        let file = match create() {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+                create()
+            }
+            other => other,
+        };
+        let mut file = match file {
+            Ok(f) => f,
+            // No se creó nada nuestro: no hay temporal que borrar.
+            Err(e) => return Err(SaveError::Io(e.to_string())),
+        };
         let written = (|| -> std::io::Result<std::fs::Metadata> {
-            let mut file = std::fs::File::create(&tmp)?;
             // Tras crear, para que la máscara del proceso (umask) no recorte los permisos.
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
-            drop(file);
             std::fs::rename(&tmp, &self.path)?;
             // Que el cambio de nombre también llegue al disco; si la carpeta no se deja, da igual.
             if let Ok(d) = std::fs::File::open(dir) {
@@ -503,6 +580,7 @@ impl Buffer {
             }
             std::fs::symlink_metadata(&self.path)
         })();
+        drop(file);
         let meta = match written {
             Ok(meta) => meta,
             Err(e) => {
@@ -511,8 +589,10 @@ impl Buffer {
             }
         };
         self.stamp = Stamp::of(&meta);
+        self.ino = meta.ino();
         self.mode = mode;
         self.disk = self.lines.clone();
+        self.disk_crlf = self.crlf.clone();
         self.origin = (1..=self.lines.len() as u32).map(Some).collect();
         self.undo.clear();
         self.redo.clear();
@@ -714,20 +794,45 @@ mod tests {
             ("5", ""),
             ("6", "\n"),
             ("7", "a\n\n"),
+            ("8", "a\r\nb\nc\r\n"),
+            ("9", "a\rb\nc\r"),
         ] {
             let path = tmp.file(name, text);
             let mut b = Buffer::open(&path).unwrap();
-            assert!(b.save(false).is_ok());
+            // Forzado, para que de verdad escriba aunque no haya cambios.
+            assert!(b.save(true).is_ok());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{text:?}");
         }
-        // Con finales mezclados manda la mayoría: aquí CRLF, y la línea LF pasa a CRLF al editar.
+        // Con finales mezclados cada línea conserva el suyo: solo cambia la editada.
         let mixed = tmp.file("mezcla.txt", "a\r\nb\nc\r\n");
         let mut b = Buffer::open(&mixed).unwrap();
         assert_eq!(b.lines(), ["a", "b", "c"]);
-        b.set_cursor(at(0, 1));
+        b.end();
         b.insert("!");
         assert!(b.save(false).is_ok());
-        assert_eq!(std::fs::read_to_string(&mixed).unwrap(), "a!\r\nb\r\nc\r\n");
+        assert_eq!(std::fs::read_to_string(&mixed).unwrap(), "a!\r\nb\nc\r\n");
+        // Mayoría LF con una línea CRLF: el `\r` no es texto, el cursor no se pone tras él.
+        let mixed = tmp.file("mezcla-lf.txt", "a\r\nb\nc\n");
+        let mut b = Buffer::open(&mixed).unwrap();
+        assert_eq!(b.lines(), ["a", "b", "c"]);
+        b.end();
+        assert_eq!(b.cursor(), at(0, 1));
+        b.insert("x");
+        assert!(b.save(false).is_ok());
+        assert_eq!(std::fs::read_to_string(&mixed).unwrap(), "ax\r\nb\nc\n");
+        // Partir una línea CRLF en un archivo LF: las dos mitades llevan CRLF; unir la LF de
+        // debajo deja el final de la de abajo.
+        let mut b = Buffer::open(&mixed).unwrap();
+        b.set_cursor(at(0, 1));
+        b.insert("\n");
+        b.end();
+        b.delete();
+        assert!(b.save(false).is_ok());
+        assert_eq!(std::fs::read_to_string(&mixed).unwrap(), "a\r\nxb\nc\n");
+        // Un `\r` suelto en mitad de una línea es texto.
+        let lone = tmp.file("suelto.txt", "a\rb\n");
+        let b = Buffer::open(&lone).unwrap();
+        assert_eq!(b.lines(), ["a\rb"]);
     }
 
     #[test]
@@ -750,6 +855,88 @@ mod tests {
         b.insert("\nd");
         assert!(b.save(false).is_ok());
         assert_eq!(std::fs::read(&path).unwrap(), b"a\r\nB\r\nd\r\nc");
+    }
+
+    #[test]
+    fn pegar_crlf() {
+        let tmp = Tmp::new("pegar");
+        let path = tmp.file("a.txt", "a\r\nb\r\n");
+        let mut b = Buffer::open(&path).unwrap();
+        b.insert("x\r\ny\rz");
+        assert_eq!(b.lines(), ["x", "y", "za", "b"]);
+        assert!(b.save(false).is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), b"x\r\ny\r\nza\r\nb\r\n");
+    }
+
+    #[test]
+    fn guardar_sin_cambios_no_escribe() {
+        let tmp = Tmp::new("sincambios");
+        let path = tmp.file("a.txt", "uno\n");
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        let mut b = Buffer::open(&path).unwrap();
+        b.insert("x");
+        b.undo();
+        // Aunque otro lo haya cambiado: no hay nada nuestro que escribir.
+        std::fs::write(&path, "otro\n").unwrap();
+        assert!(b.save(false).is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "otro\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+    }
+
+    #[test]
+    fn no_guarda_solo_lectura() {
+        let tmp = Tmp::new("sololectura");
+        let path = tmp.file("a.txt", "uno\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let mut b = Buffer::open(&path).unwrap();
+        b.insert("x");
+        let Err(SaveError::Io(msg)) = b.save(false) else {
+            panic!("no debía escribir un archivo de solo lectura");
+        };
+        assert_eq!(msg, "el archivo es de solo lectura");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "uno\n");
+        assert!(b.dirty());
+    }
+
+    #[test]
+    fn temporal_previo_no_se_sigue() {
+        let tmp = Tmp::new("temporal");
+        let path = tmp.file("a.txt", "uno\n");
+        let victim = tmp.file("victima.txt", "intacta\n");
+        let stale = tmp.0.join(format!(".a.txt.colibri-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &stale).unwrap();
+        let mut b = Buffer::open(&path).unwrap();
+        b.insert("x");
+        assert!(b.save(false).is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "xuno\n");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intacta\n");
+        assert!(std::fs::symlink_metadata(&stale).is_err());
+        // Un resto normal de un guardado cortado tampoco estorba.
+        std::fs::write(&stale, "resto").unwrap();
+        b.insert("y");
+        assert!(b.save(false).is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "xyuno\n");
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn sustituido_con_misma_huella() {
+        let tmp = Tmp::new("inodo");
+        let path = tmp.file("a.txt", "uno\n");
+        let mut b = Buffer::open(&path).unwrap();
+        b.insert("x");
+        // Otro archivo del mismo tamaño y fecha, renombrado encima: solo cambia el inodo.
+        let other = tmp.file("otro.txt", "dos\n");
+        let when = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert!(matches!(b.save(false), Err(SaveError::Changed)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "dos\n");
     }
 
     #[test]
