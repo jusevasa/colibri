@@ -97,8 +97,8 @@ pub struct File {
 /// queda vacío; se lee siempre con `get`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Highlights {
-    pub new: Vec<Vec<highlight::Span>>,
-    pub old: Vec<Vec<highlight::Span>>,
+    pub new: highlight::Spans,
+    pub old: highlight::Spans,
     /// Hash de la ruta y de los dos textos: si en el diff siguiente da lo mismo, se reutiliza
     /// este `Arc` sin volver a resaltar.
     key: u64,
@@ -933,7 +933,7 @@ fn run_jobs(jobs: Vec<Job>) -> Vec<(usize, Highlights)> {
         while let Some(j) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
             let side = |t: &str| {
                 if t.is_empty() {
-                    Vec::new()
+                    highlight::Spans::default()
                 } else {
                     highlight::spans(&j.lang, t)
                 }

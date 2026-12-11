@@ -48,6 +48,75 @@ pub struct Span {
     pub class: Class,
 }
 
+/// Los tramos de un texto, por línea, en una sola lista: `spans` de todas las líneas seguidas
+/// y `starts[i]` el primero de la línea `i`. Un `Vec` por línea eran ~80.000 asignaciones en
+/// el repo de 20.000 líneas cambiadas (ver «Resaltado» en `AGENTS.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Spans {
+    spans: Vec<Span>,
+    starts: Vec<u32>,
+}
+
+impl Spans {
+    /// Número de líneas (también las que no tienen tramos).
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+
+    /// Los tramos de la línea `i` (0 = primera); None pasada la última.
+    pub fn get(&self, i: usize) -> Option<&[Span]> {
+        let start = *self.starts.get(i)? as usize;
+        let end = self
+            .starts
+            .get(i + 1)
+            .map_or(self.spans.len(), |&e| e as usize);
+        Some(&self.spans[start..end])
+    }
+
+    #[cfg(test)]
+    pub fn iter(&self) -> impl Iterator<Item = &[Span]> {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+
+    /// Lleva las líneas hasta `lines` (las nuevas, sin tramos).
+    fn grow(&mut self, lines: usize) {
+        let n = self.spans.len() as u32;
+        self.starts.resize(lines.max(self.starts.len()), n);
+    }
+
+    /// Añade un tramo a la línea `line`, unido al anterior si es contiguo y de la misma clase.
+    /// Los tramos llegan en orden: uno de una línea anterior a la última (no pasa con
+    /// tree-sitter-highlight, que recorre el texto de principio a fin) se descarta.
+    fn push(&mut self, line: usize, span: Span) {
+        if line + 1 < self.starts.len() {
+            return;
+        }
+        self.grow(line + 1);
+        if self.spans.len() > self.starts[line] as usize
+            && let Some(ultimo) = self.spans.last_mut()
+            && ultimo.end == span.start
+            && ultimo.class == span.class
+        {
+            ultimo.end = span.end;
+            return;
+        }
+        self.spans.push(span);
+    }
+}
+
+impl std::ops::Index<usize> for Spans {
+    type Output = [Span];
+
+    fn index(&self, i: usize) -> &[Span] {
+        self.get(i).expect("línea fuera de rango")
+    }
+}
+
 /// Gramáticas. `MarkdownInline` no sale de `lang_for`: la inyecta el Markdown de bloque.
 /// Swift no está: tree-sitter-swift 0.7 añadía 4,2 MB al binario, y el límite es 1,5 MB
 /// por gramática (medido quitándola sola de un `cargo build --release`).
@@ -332,20 +401,16 @@ thread_local! {
 
 /// Tramos por línea (índice 0 = línea 1), tantas líneas como `text.lines()`. Sin errores:
 /// si tree-sitter falla, vacío (quien lo use mira con `get`).
-pub fn spans(lang: &Lang, text: &str) -> Vec<Vec<Span>> {
+pub fn spans(lang: &Lang, text: &str) -> Spans {
     let Some(config) = config(lang.0) else {
-        return Vec::new();
+        return Spans::default();
     };
     RESALTADOR
         .with_borrow_mut(|h| tramos(h, config, text))
         .unwrap_or_default()
 }
 
-fn tramos(
-    h: &mut Highlighter,
-    conf: &'static HighlightConfiguration,
-    text: &str,
-) -> Option<Vec<Vec<Span>>> {
+fn tramos(h: &mut Highlighter, conf: &'static HighlightConfiguration, text: &str) -> Option<Spans> {
     // Inicio de cada línea en bytes; la línea `i` va de `inicios[i]` a su contenido sin `\n`
     // ni `\r` final, como `str::lines`.
     let mut inicios = vec![0usize];
@@ -360,7 +425,7 @@ fn tramos(
         let c = c.strip_suffix('\n').unwrap_or(c);
         inicios[linea] + c.strip_suffix('\r').unwrap_or(c).len()
     };
-    let mut out: Vec<Vec<Span>> = vec![Vec::new(); inicios.len()];
+    let mut out = Spans::default();
     let eventos = h
         .highlight(conf, text.as_bytes(), None, None, |nombre| {
             por_nombre(nombre).and_then(config)
@@ -382,11 +447,13 @@ fn tramos(
                     let base = inicios[linea];
                     let hasta = end.min(fin_de(linea));
                     if hasta > desde {
-                        empuja(
-                            &mut out[linea],
-                            (desde - base) as u32,
-                            (hasta - base) as u32,
-                            class,
+                        out.push(
+                            linea,
+                            Span {
+                                start: (desde - base) as u32,
+                                end: (hasta - base) as u32,
+                                class,
+                            },
                         );
                     }
                     linea += 1;
@@ -395,19 +462,9 @@ fn tramos(
             }
         }
     }
+    out.grow(inicios.len());
+    out.spans.shrink_to_fit();
     Some(out)
-}
-
-/// Añade un tramo, uniéndolo al anterior si es contiguo y de la misma clase.
-fn empuja(linea: &mut Vec<Span>, start: u32, end: u32, class: Class) {
-    if let Some(ultimo) = linea.last_mut()
-        && ultimo.end == start
-        && ultimo.class == class
-    {
-        ultimo.end = end;
-        return;
-    }
-    linea.push(Span { start, end, class });
 }
 
 #[cfg(test)]
@@ -440,6 +497,34 @@ mod tests {
         assert!(tiene(&l, "fn", Class::Keyword), "{l:?}");
         assert!(tiene(&l, "let", Class::Keyword), "{l:?}");
         assert!(tiene(&l, "\"hola\"", Class::String), "{l:?}");
+    }
+
+    #[test]
+    fn tramos_planos_por_linea() {
+        let rust = lang_for("a.rs").unwrap();
+        let todo = spans(&rust, "fn a() {}\n\nlet b = 1;\n");
+        assert_eq!(todo.len(), 3);
+        assert!(!todo[0].is_empty());
+        assert_eq!(todo.get(1), Some(&[][..]));
+        assert!(!todo[2].is_empty());
+        assert_eq!(todo.get(3), None);
+        // Contiguos y de la misma clase se unen; uno de una línea ya pasada se descarta.
+        let mut s = Spans::default();
+        let t = |start, end| Span {
+            start,
+            end,
+            class: Class::Keyword,
+        };
+        s.push(2, t(0, 2));
+        s.push(2, t(2, 4));
+        s.push(0, t(0, 1));
+        s.push(3, t(4, 5));
+        s.grow(5);
+        assert_eq!(s.len(), 5);
+        assert_eq!(s.get(0), Some(&[][..]));
+        assert_eq!(&s[2], &[t(0, 4)][..]);
+        assert_eq!(&s[3], &[t(4, 5)][..]);
+        assert_eq!(s.get(4), Some(&[][..]));
     }
 
     #[test]

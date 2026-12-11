@@ -1372,14 +1372,7 @@ fn draw_row(
                 (_, _, Some(n)) => hl.new.get((n as usize).checked_sub(1)?),
                 _ => None,
             });
-            line(
-                l.new,
-                sign,
-                &l.text,
-                color,
-                staged,
-                spans.map_or(&[], Vec::as_slice),
-            );
+            line(l.new, sign, &l.text, color, staged, spans.unwrap_or(&[]));
         }
         Row::Shown { file, new } => {
             let text = state.gap_text(d, file, new);
@@ -1387,14 +1380,7 @@ fn draw_row(
                 .hl
                 .as_ref()
                 .and_then(|hl| hl.new.get((new as usize).checked_sub(1)?));
-            line(
-                Some(new),
-                "",
-                &text,
-                None,
-                false,
-                spans.map_or(&[], Vec::as_slice),
-            );
+            line(Some(new), "", &text, None, false, spans.unwrap_or(&[]));
         }
         Row::Gap { file, hunk, lines } => {
             if selected {
