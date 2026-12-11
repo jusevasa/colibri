@@ -10,6 +10,9 @@ mod complete;
 mod config;
 mod dashboard;
 mod debug;
+// Se usa a partir del panel (tarea 5).
+#[allow(dead_code)]
+mod diff;
 mod disk;
 mod drag;
 mod git;
