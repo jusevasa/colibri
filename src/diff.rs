@@ -408,6 +408,8 @@ pub struct Watch {
     /// Carpeta y actividad de la última consulta lanzada.
     asked: Option<(PathBuf, u64)>,
     asked_at: Instant,
+    /// Una consulta forzada que quedó pendiente porque había otra en curso.
+    force: bool,
 }
 
 impl Watch {
@@ -417,12 +419,15 @@ impl Watch {
             running: Arc::new(AtomicBool::new(false)),
             asked: None,
             asked_at: Instant::now() - MIN_GAP,
+            force: false,
         }
     }
 
     /// El diff de `cwd` y su versión, que sube cada vez que llega un resultado nuevo.
     /// `activity`: la de la pestaña sin congelar. `urgent`: abrir, cambiar de pestaña o que el
-    /// agente acabe de terminar; salta `MIN_GAP`, pero nunca lanza un segundo hilo.
+    /// agente acabe de terminar. Solo para eventos puntuales, nunca en cada cuadro: fuerza una
+    /// consulta aunque la actividad no haya cambiado (un editor externo no deja salida) y salta
+    /// `MIN_GAP`. Si ya hay un hilo, la consulta queda pendiente y sale al terminar este.
     pub fn get(
         &mut self,
         ctx: &egui::Context,
@@ -432,9 +437,11 @@ impl Watch {
     ) -> (Loaded, u64) {
         let new_dir = self.asked.as_ref().is_none_or(|(dir, _)| dir != cwd);
         let stale = new_dir || self.asked.as_ref().is_some_and(|(_, a)| *a != activity);
-        if stale && !self.running.load(Ordering::Relaxed) {
+        self.force |= urgent;
+        if (stale || self.force) && !self.running.load(Ordering::Relaxed) {
             let wait = MIN_GAP.saturating_sub(self.asked_at.elapsed());
-            if urgent || new_dir || wait.is_zero() {
+            if self.force || new_dir || wait.is_zero() {
+                self.force = false;
                 self.asked = Some((cwd.to_path_buf(), activity));
                 self.asked_at = Instant::now();
                 self.running.store(true, Ordering::Relaxed);
@@ -769,6 +776,52 @@ index 1111111..2222222 100644
         w.get(&ctx, &dir, 2, true);
         for _ in 0..500 {
             if w.get(&ctx, &dir, 2, false).1 > v {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("la versión no subió");
+    }
+
+    #[test]
+    fn urgente_fuerza_aunque_la_actividad_sea_la_misma() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "uno\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut w = Watch::new();
+        w.get(&ctx, &dir, 1, true);
+        let (_, v) = esperar(&mut w, &ctx, &dir, 1);
+        w.get(&ctx, &dir, 1, true);
+        for _ in 0..500 {
+            if w.get(&ctx, &dir, 1, false).1 > v {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("la versión no subió");
+    }
+
+    #[test]
+    fn urgente_con_hilo_en_curso_queda_pendiente() {
+        let dir = repo();
+        let _g = Limpiar(dir.clone());
+        std::fs::write(dir.join("a.txt"), "uno\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut w = Watch::new();
+        w.get(&ctx, &dir, 1, true);
+        let (_, v) = esperar(&mut w, &ctx, &dir, 1);
+        // Simula un hilo en curso: la petición urgente no lanza nada, pero se recuerda.
+        w.running.store(true, Ordering::Relaxed);
+        w.get(&ctx, &dir, 1, true);
+        assert!(w.force);
+        assert_eq!(w.get(&ctx, &dir, 1, false).1, v);
+        // Al acabar el hilo, la siguiente llamada, aunque no sea urgente, lanza la consulta.
+        w.running.store(false, Ordering::Relaxed);
+        w.get(&ctx, &dir, 1, false);
+        assert!(!w.force);
+        for _ in 0..500 {
+            if w.get(&ctx, &dir, 1, false).1 > v {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
