@@ -568,6 +568,13 @@ fn rows_ui(
         }
         area = area.vertical_scroll_offset(offset.max(0.0));
     }
+    // Desplazar con la rueda sobre el panel o navegar con el teclado: modo fluido del pintor,
+    // como en la terminal (sin él, un cuadro cada tres refrescos: 20/s a 60 Hz).
+    let (events, scroll_y) = ui.input(|i| (i.events.clone(), i.smooth_scroll_delta.y));
+    let scrolling = scroll_y != 0.0 && ui.rect_contains_pointer(body);
+    if crate::view::wants_smooth(&events, active, scrolling, false) {
+        crate::shell::animating(ui.ctx());
+    }
     let mut clicked = None;
     let out = ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
