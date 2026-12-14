@@ -5,10 +5,12 @@
 # cargar tu .zshenv de verdad: el resto del arranque (.zprofile, .zshrc, .zlogin) es el
 # tuyo, sin tocar.
 #
-# Lo único que añade es un gancho `precmd` que envuelve el prompt en un hiperenlace
-# (OSC 8) «colibri-prompt:<carpeta>». No se ve, pero las celdas del prompt quedan
-# marcadas en la terminal: Colibrí sabe así qué celdas son prompt y en qué carpeta se
-# pintó, sin adivinarlo por el texto. En otra terminal esto no se carga.
+# Añade un gancho `precmd` que envuelve el prompt en un hiperenlace (OSC 8)
+# «colibri-prompt:<carpeta>». No se ve, pero las celdas del prompt quedan marcadas en la
+# terminal: Colibrí sabe así qué celdas son prompt y en qué carpeta se pintó, sin
+# adivinarlo por el texto. Y un gancho `preexec` que apunta cada comando con su hora y su
+# carpeta en el registro que indica Colibrí, para la lista de ↑. En otra terminal esto no
+# se carga.
 
 if [[ -n ${COLIBRI_ZDOTDIR+x} ]]; then
   export ZDOTDIR=$COLIBRI_ZDOTDIR
@@ -16,6 +18,11 @@ if [[ -n ${COLIBRI_ZDOTDIR+x} ]]; then
 else
   unset ZDOTDIR
 fi
+# Dónde apuntar los comandos (vacío: en ninguna parte). Se guarda en una variable del shell
+# y se quita del entorno: así no la heredan los programas de la pestaña, ni otro Colibrí
+# que se lance desde ella.
+typeset -g _colibri_log=${COLIBRI_CMDLOG-}
+unset COLIBRI_CMDLOG
 if [[ -r ${ZDOTDIR:-$HOME}/.zshenv ]]; then
   builtin source -- ${ZDOTDIR:-$HOME}/.zshenv
 fi
@@ -63,6 +70,23 @@ if [[ -o interactive ]]; then
   # Anota cuándo empieza cada comando, para saber cuánto duró.
   _colibri_preexec() {
     typeset -gF _colibri_t0=$EPOCHREALTIME
+    # Apunta el comando para la lista de ↑ (ver `history.rs`): hora, carpeta y el comando
+    # tal cual, separados por 0x1f y acabados en NUL. No se guarda lo que zsh tampoco
+    # guardaría: con `$1` vacío (historial apagado), lo que empieza por espacio (como
+    # `hist_ignore_space`) y lo que encaja con `HISTORY_IGNORE`. Lo que rechace un gancho
+    # `zshaddhistory` sí se apunta: no hay forma de saberlo desde aquí.
+    [[ -n $_colibri_log && -n $1 && $1 != ' '* ]] || return 0
+    [[ -n ${HISTORY_IGNORE-} && $1 == ${~HISTORY_IGNORE} ]] && return 0
+    # `sysopen`/`syswrite` (zsh/system) en vez de `print >>`: crea el archivo con 600 aunque
+    # lo hayan borrado y sin mirar `noclobber`, falla en silencio (`2>/dev/null` no calla un
+    # `>>` que no se puede abrir) y escribe de una vez, así que dos pestañas a la vez no
+    # mezclan registros largos. Solo builtins: nada de procesos que retrasen el comando.
+    # Todo entre comillas: aquí no rige `emulate -L zsh` y con `sh_word_split` una ruta con
+    # espacios se partiría.
+    local fd
+    sysopen -a -m 600 -o creat -u fd -- "$_colibri_log" 2>/dev/null || return 0
+    syswrite -o $fd -- "$EPOCHSECONDS"$'\x1f'"$PWD"$'\x1f'"$1"$'\0' 2>/dev/null
+    exec {fd}>&-
   }
 
   # La marca hay que ponerla después del último gancho: los temas escriben PROMPT en el
@@ -234,6 +258,10 @@ if [[ -o interactive ]]; then
   }
 
   zmodload zsh/datetime
+  # Para apuntar los comandos (`_colibri_preexec`); sin el módulo no se apunta nada.
+  if [[ -n $_colibri_log ]] && ! zmodload -F zsh/system b:sysopen b:syswrite 2>/dev/null; then
+    _colibri_log=
+  fi
   typeset -ga precmd_functions preexec_functions
   precmd_functions+=(_colibri_precmd)
   preexec_functions+=(_colibri_preexec)

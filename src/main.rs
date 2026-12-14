@@ -507,6 +507,10 @@ impl App {
         let script = debug::Script::from_env();
         // Con el guion no hay hilo de actualizaciones: nunca se conecta (el aviso se simula).
         let updates = updates::Updates::start(env!("CARGO_PKG_VERSION"), script.is_none());
+        // El registro de comandos de la integración de zsh no crece sin fin.
+        if let Some(p) = history::log_path() {
+            history::trim_log(&p);
+        }
         let mut app = Self {
             pal: Palette::new(&cfg.theme),
             keys: Keys::new(&cfg.keys),
@@ -935,23 +939,45 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Lee el historial del shell y le suma lo tecleado aquí (primero la pestaña activa).
+    /// Lee el historial del shell, el registro de la integración de zsh y lo tecleado en las
+    /// pestañas que no la tienen (la activa, la última), con lo usado en la carpeta del prompt
+    /// de la pestaña activa primero.
     fn load_history(&mut self) {
         let shell = if self.cfg.shell.is_empty() {
             std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
         } else {
             self.cfg.shell.clone()
         };
-        let mut typed: Vec<String> = Vec::new();
+        let mut typed: Vec<history::Use> = Vec::new();
+        // Lo tecleado solo cuenta en las pestañas sin la integración de zsh: las que la
+        // tienen ya apuntan cada comando en el registro.
         for (i, s) in self.w.sessions.iter().enumerate() {
-            if i != self.w.active {
+            if i != self.w.active && !s.logs_history {
                 typed.extend(s.typed.iter().cloned());
             }
         }
-        if let Some(s) = self.w.sessions.get(self.w.active) {
+        if let Some(s) = self
+            .w
+            .sessions
+            .get(self.w.active)
+            .filter(|s| !s.logs_history)
+        {
             typed.extend(s.typed.iter().cloned());
         }
-        self.w.history = history::load(&shell, &typed);
+        // La carpeta del prompt (sin marca, la del sondeo, que hay que comparar resuelta).
+        let (here, resolve) = match self.w.sessions.get(self.w.active) {
+            Some(s) => s
+                .prompt_dir()
+                .map_or_else(|| (s.cwd.clone(), true), |d| (d, false)),
+            None => (dirs::home_dir().unwrap_or_default(), true),
+        };
+        self.w.history = history::load(
+            &shell,
+            history::log_path().as_deref(),
+            &typed,
+            &here,
+            resolve,
+        );
     }
 
     /// Abre el historial sobre el prompt, filtrado por lo que ya hay escrito (como prefijo),
