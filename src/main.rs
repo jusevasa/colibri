@@ -10,10 +10,14 @@ mod complete;
 mod config;
 mod dashboard;
 mod debug;
+mod diff;
+mod diff_edit;
+mod diff_view;
 mod disk;
 mod drag;
 mod git;
 mod grid;
+mod highlight;
 mod history;
 mod hotkey;
 mod i18n;
@@ -47,6 +51,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+
+/// Resultado de un `s` del panel de cambios: vacío mientras corre git.
+type DiffOp = Arc<std::sync::Mutex<Option<Result<(), diff::StageError>>>>;
 
 const TAB_BAR_H: f32 = 38.0;
 /// Colores que se le pueden poner a una pestaña desde su menú (clic derecho).
@@ -155,6 +162,10 @@ pub enum Cmd {
     SearchAgents,
     TogglePorts,
     ToggleProcs,
+    /// Panel de revisión de cambios.
+    ToggleDiff,
+    /// Teclado de la terminal al panel de cambios y al revés.
+    FocusDiff,
     FontBigger,
     FontSmaller,
     FontReset,
@@ -197,6 +208,8 @@ impl Keys {
             (Cmd::ToggleAgents, &k.toggle_agents),
             (Cmd::SearchAgents, &k.search_agents),
             (Cmd::TogglePorts, &k.toggle_ports),
+            (Cmd::ToggleDiff, &k.toggle_diff),
+            (Cmd::FocusDiff, &k.focus_diff),
             (Cmd::FontBigger, &k.font_bigger),
             (Cmd::FontSmaller, &k.font_smaller),
             (Cmd::FontReset, &k.font_reset),
@@ -262,6 +275,11 @@ struct App {
     installed: Arc<std::sync::Mutex<Option<Vec<session::Agent>>>>,
     show_ports: bool,
     show_procs: bool,
+    /// Panel de revisión de cambios de cada pestaña (por `Session::id`): tener entrada es
+    /// tenerlo abierto, y la entrada es su vista (plegados, línea elegida, ampliado…). Vive
+    /// en `App` para que una pestaña que pasa a otra ventana se lo lleve. Arranca vacío y no
+    /// se guarda.
+    diff_tabs: std::collections::HashMap<u64, diff_view::State>,
     monitor: procs::Monitor,
     proc_search: String,
     proc_sort_mem: bool,
@@ -364,6 +382,27 @@ pub struct Win {
     pick_base: Option<PathBuf>,
     /// Rama y cambios de la carpeta de la pestaña activa (barra de estado).
     git: git::Watch,
+    /// Panel de revisión (el estado de cada pestaña va en `App::diff_tabs`): la pestaña a la
+    /// que sirve lo de abajo (la activa en la última pasada)…
+    diff_tab: Option<u64>,
+    /// …el hilo que calcula el diff de la pestaña activa…
+    diff_watch: diff::Watch,
+    /// …el diff que se dibujó por última vez (carpeta, versión y diff)…
+    diff_shown: Option<(PathBuf, u64, Arc<diff::Diff>)>,
+    /// …y la pestaña, su carpeta y su `busy` en la última pasada con el panel abierto
+    /// (`None` = cerrado): al cambiar, se pide el diff aunque no haya actividad.
+    diff_edge: Option<(u64, PathBuf, bool)>,
+    /// `s` en marcha (con la pestaña que lo pidió): el hilo de `diff::apply_stage` deja aquí
+    /// su resultado al acabar.
+    diff_op: Option<(u64, DiffOp)>,
+    /// Acabó un `s` y aún no llegó un diff pedido después (`diff::launched` al acabar): hasta
+    /// entonces otro `s` usaría el diff de antes y caería fuera de sitio.
+    diff_wait: Option<u64>,
+    /// Pedir el diff en la próxima pasada aunque no haya actividad (acabó un `s`).
+    diff_kick: bool,
+    /// Aviso del pie del panel: de qué pestaña es (`Session::id`; solo se ve en su panel),
+    /// el texto y hasta cuándo se ve.
+    diff_note: Option<(u64, String, Instant)>,
     /// Vista previa (Quick Look) abierta desde el desplegable de carpetas.
     preview: Option<std::process::Child>,
     /// Si macOS puede mover la ventana ahora mismo (se apaga con el puntero sobre las pestañas).
@@ -439,6 +478,14 @@ impl Win {
             pick_new_tab: false,
             pick_base: None,
             git: git::Watch::new(),
+            diff_tab: None,
+            diff_watch: diff::Watch::new(),
+            diff_shown: None,
+            diff_edge: None,
+            diff_op: None,
+            diff_wait: None,
+            diff_kick: false,
+            diff_note: None,
             preview: None,
             window_movable: None,
             term_rect: Rect::NOTHING,
@@ -483,6 +530,7 @@ impl App {
             installed: agents::find_installed(&cfg.shell),
             show_ports: cfg.show_ports,
             show_procs: cfg.show_processes,
+            diff_tabs: Default::default(),
             monitor: procs::Monitor::start(),
             proc_search: String::new(),
             proc_sort_mem: false,
@@ -651,6 +699,9 @@ impl App {
                     system(m.show_all, sel!(unhideAllApplications:), ""),
                     Entry::Separator,
                     cmd(m.restart, Cmd::Restart),
+                    // Con cambios sin guardar en el panel, `terminate:` espera a la
+                    // pregunta (`macos::install_quit_guard`), venga de aquí, del Dock o de
+                    // cerrar sesión.
                     system(m.quit, sel!(terminate:), "cmd+q"),
                 ],
             },
@@ -694,6 +745,8 @@ impl App {
                     cmd(m.search_agents, Cmd::SearchAgents),
                     cmd(m.ports_panel, Cmd::TogglePorts),
                     cmd(m.procs_panel, Cmd::ToggleProcs),
+                    cmd(m.diff_panel, Cmd::ToggleDiff),
+                    cmd(m.diff_focus, Cmd::FocusDiff),
                     Entry::Separator,
                     cmd(m.font_bigger, Cmd::FontBigger),
                     cmd(m.font_smaller, Cmd::FontSmaller),
@@ -1178,7 +1231,9 @@ impl App {
             return;
         }
         // Se apunta para ⌘⇧T y se suelta: el proceso termina ya (`Pty::drop`).
-        let tab = tab_record(&self.w.sessions.remove(i));
+        let gone = self.w.sessions.remove(i);
+        self.diff_forget(gone.id);
+        let tab = tab_record(&gone);
         if let Some(win) = self.cur {
             self.remember(Closed::Tab { tab, win, index: i });
         }
@@ -1212,6 +1267,10 @@ impl App {
             self.cancel_overlay();
         }
         let mut s = self.w.sessions.remove(i);
+        // Su panel (en `App::diff_tabs`) va con ella; lo que tenía la ventana, no.
+        if self.w.diff_tab == Some(s.id) {
+            self.diff_leave();
+        }
         if self.w.active > i || self.w.active >= self.w.sessions.len() {
             self.w.active = self.w.active.saturating_sub(1);
         }
@@ -1333,6 +1392,638 @@ impl App {
                 self.detach_to_new_window(i, corner);
             }
         }
+    }
+
+    /// Id de la pestaña activa de la ventana en curso.
+    fn active_id(&self) -> Option<u64> {
+        self.w.sessions.get(self.w.active).map(|s| s.id)
+    }
+
+    /// La pestaña activa tiene el panel de cambios abierto.
+    fn diff_open(&self) -> bool {
+        self.diff_ref().is_some()
+    }
+
+    /// Estado del panel de la pestaña activa, si lo tiene abierto.
+    fn diff_ref(&self) -> Option<&diff_view::State> {
+        self.diff_tabs.get(&self.active_id()?)
+    }
+
+    fn diff_state(&mut self) -> Option<&mut diff_view::State> {
+        let id = self.active_id()?;
+        self.diff_tabs.get_mut(&id)
+    }
+
+    /// Si la pestaña activa ya no es a la que servía el panel de la ventana (`diff_tab`),
+    /// aparca la anterior y deja la ventana lista para la nueva. Barato: se llama antes de
+    /// tocar el panel en cada pasada.
+    fn diff_follow(&mut self) {
+        let cur = self.active_id();
+        if self.w.diff_tab == cur {
+            return;
+        }
+        self.diff_leave();
+        self.w.diff_tab = cur;
+        // Se dejó ampliado: vuelve ampliado y con el teclado (sin él, `ui` lo devolvería a su
+        // hueco, ver la invariante de `full`).
+        if let Some(st) = self.diff_state() {
+            st.focus |= st.full;
+        }
+    }
+
+    /// La pestaña a la que servía el panel de la ventana deja de ser la activa (otra pestaña,
+    /// se va a otra ventana): su estado suelta filas y textos y guarda dónde iba; pierde el
+    /// teclado. La ventana suelta el diff que se veía, que es de esa pestaña.
+    fn diff_leave(&mut self) {
+        let shown = self.w.diff_shown.take();
+        if let Some(id) = self.w.diff_tab.take()
+            && let Some(st) = self.diff_tabs.get_mut(&id)
+        {
+            match &shown {
+                Some((_, _, d)) => st.park(d),
+                // Sin diff a la vista (se dejó antes de que llegara): no hay anclas nuevas que
+                // tomar, se quedan las que hubiera, pero las filas y textos se sueltan igual.
+                None => st.shed(),
+            }
+            st.focus = false;
+        }
+    }
+
+    /// La pestaña `id` ya no existe: suelta su panel.
+    fn diff_forget(&mut self, id: u64) {
+        self.diff_tabs.remove(&id);
+        if self.w.diff_tab == Some(id) {
+            self.w.diff_tab = None;
+            self.w.diff_shown = None;
+        }
+    }
+
+    /// Abre o cierra el panel de revisión de la pestaña activa. Comparte hueco con Puertos y
+    /// Procesos, que son de toda la app: mientras se ve, ellos no se ven (no se cierran), y
+    /// abrirlos cierra el de la pestaña activa (ver `toggle_ports`).
+    fn set_diff(&mut self, on: bool) {
+        self.diff_follow();
+        let Some(id) = self.active_id() else {
+            return;
+        };
+        if on {
+            self.diff_tabs.entry(id).or_default().focus = true;
+        } else if self.guard(&[id], overlay::Then::ClosePanel(id)) {
+            // Cerrar suelta su memoria; la de la ventana (diff, hilo), en la pasada siguiente.
+            // Con cambios sin guardar, antes pregunta (`guard`).
+            self.diff_tabs.remove(&id);
+        }
+    }
+
+    /// ⌘E: el teclado pasa de la terminal al panel de cambios o al revés (ampliado, el panel
+    /// vuelve a su hueco al dejarlo, como con Esc). Cerrado, lo abre con el teclado.
+    fn focus_diff(&mut self) {
+        self.diff_follow();
+        if let Some(id) = self.active_id() {
+            diff_view::hand_off(&mut self.diff_tabs, id, &self.w.ctx);
+        }
+    }
+
+    /// Antes de cerrar el panel, una pestaña o la ventana, o de salir, con las pestañas `ids`:
+    /// true si nada sin guardar se perdería (adelante). Si no, abre en esta ventana la
+    /// pregunta (`Overlay::Ask`, que sigue con `then` tras «Guardar» o «Descartar») y
+    /// devuelve false; con una pregunta ya abierta, no abre otra.
+    fn guard(&mut self, ids: &[u64], then: overlay::Then) -> bool {
+        if matches!(self.w.overlay, overlay::Overlay::Ask { .. }) {
+            return false;
+        }
+        let Some(q) = diff_view::ask_close(&self.diff_tabs, ids) else {
+            return true;
+        };
+        if !matches!(self.w.overlay, overlay::Overlay::None) {
+            self.cancel_overlay();
+        }
+        if self.script.is_some() {
+            eprintln!("guion: pregunta {q:?}");
+        }
+        let sel = q.initial();
+        self.w.overlay = overlay::Overlay::Ask { q, then, sel };
+        self.show_question();
+        false
+    }
+
+    /// La pregunta recién abierta se ve: su ventana sale del Dock y pasa al frente (salir
+    /// desde el Dock la abre con la app en segundo plano). Con el guion, nunca al frente
+    /// (regla 7).
+    fn show_question(&mut self) {
+        let ctx = self.w.ctx.clone();
+        if self.script.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Un aviso del pie para la pestaña `id` que tiene que verse: la elige (en su ventana) y,
+    /// sin guion, trae esa ventana al frente.
+    fn notice_on_tab(&mut self, id: u64, text: String) {
+        let win = self
+            .parked
+            .iter()
+            .find(|(_, w)| w.sessions.iter().any(|s| s.id == id))
+            .map(|(win, _)| *win)
+            .or(self.cur);
+        let back = self.cur;
+        if let Some(win) = win {
+            self.enter(win);
+        }
+        if let Some(i) = self.w.sessions.iter().position(|s| s.id == id) {
+            self.select(i);
+        }
+        self.diff_notice(id, text, 4);
+        if self.script.is_none() {
+            self.w.ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        self.w.ctx.request_repaint();
+        if let Some(back) = back {
+            self.enter(back);
+        }
+    }
+
+    /// Las pestañas a las que afecta lo que se estaba haciendo al preguntar.
+    fn then_ids(&self, then: overlay::Then) -> Vec<u64> {
+        use overlay::Then;
+        match then {
+            Then::Save(id) | Then::ClosePanel(id) | Then::CloseTab(id) => vec![id],
+            Then::CloseWindow => self.w.sessions.iter().map(|s| s.id).collect(),
+            Then::Quit { .. } => self
+                .windows()
+                .flat_map(|w| w.sessions.iter().map(|s| s.id))
+                .collect(),
+        }
+    }
+
+    /// Salir (`terminate:` cancelado por `macos::install_quit_guard`, el paso `quit`) o
+    /// reiniciar con la versión nueva: pregunta si hay cambios sin guardar en cualquier
+    /// pestaña de cualquier ventana; si no, sale.
+    fn quit(&mut self, restart: bool) {
+        let then = overlay::Then::Quit { restart };
+        let ids = self.then_ids(then);
+        if self.guard(&ids, then) {
+            self.proceed(then);
+        }
+    }
+
+    /// Respuesta a la pregunta abierta en esta ventana (botón, Enter o el paso `answer`).
+    pub fn answer(&mut self, ctx: &egui::Context, a: diff_view::Answer) {
+        let overlay::Overlay::Ask { q, then, .. } = self.w.overlay.clone() else {
+            return;
+        };
+        let ids = self.then_ids(then);
+        // Tras ⌘S solo cuenta ese archivo; al cerrar o salir, todos los que queden.
+        let rest = !matches!(then, overlay::Then::Save(_));
+        let out = diff_view::answer(&mut self.diff_tabs, &ids, &q, a, rest);
+        if self.script.is_some() {
+            eprintln!("guion: respuesta {a:?} → {out:?}");
+        }
+        if a != diff_view::Answer::Cancel {
+            // Lo escrito o tirado se ve ya: diff urgente, y se vuelve a mezclar aunque llegue
+            // igual (un archivo descartado dejaba de estar congelado, pero el diff que se ve
+            // aún lo tenía).
+            self.w.diff_kick = true;
+            if let Some((_, version, _)) = &mut self.w.diff_shown {
+                *version = u64::MAX;
+            }
+        }
+        self.w.overlay = overlay::Overlay::None;
+        match out {
+            diff_view::Outcome::Go => self.proceed(then),
+            diff_view::Outcome::Stop => {}
+            diff_view::Outcome::Ask(q) => {
+                let sel = q.initial();
+                self.w.overlay = overlay::Overlay::Ask { q, then, sel };
+                self.show_question();
+            }
+            // El cierre se detiene; el aviso, en el panel de esa pestaña, a la vista.
+            diff_view::Outcome::Failed(tab, e) => {
+                self.notice_on_tab(tab, (i18n::t().chrome.diff_save_failed)(&e));
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Sigue con lo que se estaba haciendo al preguntar, ya sin nada sin guardar que perder.
+    fn proceed(&mut self, then: overlay::Then) {
+        use overlay::Then;
+        match then {
+            Then::Save(_) => {}
+            Then::ClosePanel(id) => {
+                self.diff_tabs.remove(&id);
+            }
+            Then::CloseTab(id) => {
+                if let Some(i) = self.w.sessions.iter().position(|s| s.id == id) {
+                    self.close_tab(i);
+                }
+            }
+            // Vuelve a pasar por `close_requested` en `logic`, que ya no pregunta.
+            Then::CloseWindow => self.w.ctx.send_viewport_cmd(ViewportCommand::Close),
+            Then::Quit { restart: true } => self.restart(),
+            // Como «Salir» de macOS, ya sin preguntar (y diferido: ver `macos::terminate`).
+            Then::Quit { restart: false } => macos::terminate(),
+        }
+    }
+
+    /// El panel de cambios de la pestaña activa ocupa el hueco de Puertos y Procesos (abierto
+    /// y no ampliado): abiertos o no, no se ven.
+    fn diff_covers_side(&self) -> bool {
+        self.diff_ref().is_some_and(|d| !d.full)
+    }
+
+    /// Puertos se ve (abierto y no tapado por el panel de cambios de la pestaña activa).
+    fn ports_visible(&self) -> bool {
+        self.show_ports && !self.diff_covers_side()
+    }
+
+    fn procs_visible(&self) -> bool {
+        self.show_procs && !self.diff_covers_side()
+    }
+
+    /// Alterna lo que se ve: con Puertos abierto pero tapado, lo muestra (cierra el panel de
+    /// cambios de la pestaña activa) en vez de cerrarlo sin que cambie nada a la vista.
+    fn toggle_ports(&mut self) {
+        let on = self.ports_visible();
+        self.show_ports = !on;
+        if !on {
+            self.set_diff(false);
+        }
+    }
+
+    fn toggle_procs(&mut self) {
+        let on = self.procs_visible();
+        self.show_procs = !on;
+        if !on {
+            self.set_diff(false);
+        }
+    }
+
+    /// Paso `diff …` del guion.
+    fn script_diff(&mut self, ctx: &egui::Context, what: &str) {
+        let (kind, arg) = what.split_once(' ').unwrap_or((what, ""));
+        let n: Option<usize> = arg.trim().parse().ok();
+        match kind {
+            "open" => self.set_diff(true),
+            "close" => self.set_diff(false),
+            // Como ⌘E.
+            "focus" => self.focus_diff(),
+            "full" => {
+                if let Some(st) = self.diff_state() {
+                    st.full = !st.full;
+                    // Ampliado va siempre con el foco (ver `ui`).
+                    st.focus |= st.full;
+                }
+            }
+            "stage" => {
+                self.diff_follow();
+                let Some((_, _, d)) = self.w.diff_shown.clone() else {
+                    eprintln!("guion: diff stage? (sin diff a la vista)");
+                    return;
+                };
+                match self.diff_state().and_then(|st| st.stage_op(&d)) {
+                    Some(op) => self.diff_stage(op),
+                    None => eprintln!("guion: diff stage? (nada que preparar en la selección)"),
+                }
+            }
+            // Como `c` (sin agente, el aviso); con texto, además lo escribe y lo envía como Enter.
+            "comment" => {
+                self.diff_follow();
+                if self.w.diff_shown.is_none() || !self.diff_open() {
+                    eprintln!("guion: diff comment? (sin diff a la vista)");
+                    return;
+                }
+                self.diff_open_comment(ctx);
+                let text = arg.trim();
+                if text.is_empty() {
+                    return;
+                }
+                let opened = self.diff_state().and_then(|st| st.comment.take());
+                if opened.is_some() {
+                    self.diff_comment(text);
+                }
+            }
+            "select" | "extend" => {
+                self.diff_follow();
+                let Some((_, _, d)) = self.w.diff_shown.clone() else {
+                    eprintln!("guion: diff {what}? (sin diff a la vista)");
+                    return;
+                };
+                let Some(st) = self.diff_state() else {
+                    eprintln!("guion: diff {what}? (panel cerrado)");
+                    return;
+                };
+                match (kind, arg.trim().parse::<isize>()) {
+                    ("select", Ok(k)) if k >= 0 => st.pick(&d, k as usize),
+                    ("extend", Ok(delta)) => st.extend(&d, delta),
+                    _ => {
+                        eprintln!("guion: diff {what}?");
+                        return;
+                    }
+                }
+                st.follow = true;
+            }
+            // Como `e` sobre la fila n (desde 0): la elige y la edita, con el teclado.
+            "edit" => {
+                self.diff_follow();
+                let (Some(n), Some((_, _, d))) = (n, self.w.diff_shown.clone()) else {
+                    eprintln!("guion: diff edit? (sin diff a la vista)");
+                    return;
+                };
+                let Some(st) = self.diff_state() else {
+                    eprintln!("guion: diff edit? (panel cerrado)");
+                    return;
+                };
+                st.pick(&d, n);
+                match st.try_edit(&d, None) {
+                    Ok(()) => {
+                        st.focus = true;
+                        // Como el doble clic, que quita el foco de egui a la terminal: sin
+                        // esto, tras devolverle el teclado (Esc) el panel no lo recuperaba
+                        // (`diff_free`).
+                        ctx.memory_mut(|m| m.request_focus(diff_view::keys_id()));
+                    }
+                    Err(diff_view::Refusal::Cant) => {
+                        eprintln!("guion: diff edit {n}? (no se puede editar)");
+                    }
+                    Err(diff_view::Refusal::Stale) => {
+                        eprintln!("guion: diff edit {n}? (el archivo cambió; se espera el diff)");
+                        self.diff_stale();
+                    }
+                }
+            }
+            // Como ⌘S.
+            "save" => {
+                self.diff_follow();
+                if let Some(diff_view::Action::SaveConflict(path)) = self.diff_save() {
+                    eprintln!("guion: diff save: {path} cambió en el disco");
+                    self.ask_conflict(path);
+                }
+            }
+            "fold" | "gap" => {
+                self.diff_follow();
+                let (Some(n), Some((_, _, d))) = (n, self.w.diff_shown.clone()) else {
+                    eprintln!("guion: diff {what}? (sin diff a la vista)");
+                    return;
+                };
+                let Some(st) = self.diff_state() else {
+                    eprintln!("guion: diff {what}? (panel cerrado)");
+                    return;
+                };
+                let found = st
+                    .rows(&d)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| match kind {
+                        "fold" => matches!(r, diff_view::Row::File(i) if *i == n),
+                        _ => matches!(r, diff_view::Row::Gap { .. }),
+                    })
+                    .nth(if kind == "fold" { 0 } else { n })
+                    .map(|(k, _)| k);
+                match found {
+                    Some(k) => {
+                        st.sel = k;
+                        st.toggle(&d);
+                        st.follow = true;
+                    }
+                    None => eprintln!("guion: diff {what}? (no existe)"),
+                }
+            }
+            _ => eprintln!("guion: diff {what}?"),
+        }
+    }
+
+    /// `s` del panel: corre `diff::apply_stage` en un hilo de una sola vez (git puede tardar o
+    /// esperar a un candado) que deja el resultado en `diff_op` y despierta las ventanas;
+    /// `diff_poll` lo recoge. Con otro `s` en marcha, o hasta que llega el diff pedido tras el
+    /// último (`diff_wait`), no se lanza nada: dos escrituras del índice a la vez chocarían en
+    /// `index.lock`, y una con el diff de antes pondría las líneas donde no van. En un archivo
+    /// en conflicto, tampoco: el pie lo dice 4 s.
+    fn diff_stage(&mut self, op: diff::StageOp) {
+        if self.w.diff_op.is_some() || self.w.diff_wait.is_some() {
+            return;
+        }
+        let (Some((_, _, d)), Some(tab)) = (self.w.diff_shown.clone(), self.active_id()) else {
+            return;
+        };
+        let Some(file) = d.files.iter().find(|f| f.path == op.path) else {
+            return;
+        };
+        if file.conflict {
+            self.diff_notice(tab, i18n::t().chrome.diff_conflict_notice.to_string(), 4);
+            return;
+        }
+        // Con cambios sin guardar se prepararía lo del disco, no lo que se ve.
+        if self
+            .diff_ref()
+            .is_some_and(|st| st.unsaved_at(&d.root, &op.path))
+        {
+            self.diff_notice(tab, i18n::t().chrome.diff_save_first.to_string(), 4);
+            return;
+        }
+        let slot: DiffOp = Default::default();
+        self.w.diff_op = Some((tab, slot.clone()));
+        std::thread::spawn(move || {
+            let file = d.files.iter().find(|f| f.path == op.path);
+            let r = file.map_or(Ok(()), |f| diff::apply_stage(&d.root, f, &op));
+            *slot.lock().unwrap() = Some(r);
+            shell::wake_all();
+        });
+    }
+
+    /// ⌘S en el panel: guarda el archivo con el cursor (o el de la fila elegida) y pide el
+    /// diff en el acto. Si el archivo cambió en el disco devuelve `SaveConflict`; otro error,
+    /// al pie 4 s.
+    fn diff_save(&mut self) -> Option<diff_view::Action> {
+        let (Some((_, _, d)), Some(tab)) = (self.w.diff_shown.clone(), self.active_id()) else {
+            return None;
+        };
+        let r = self.diff_state()?.save_current(&d);
+        match r {
+            Ok(Some(_)) => {
+                self.w.diff_kick = true;
+                None
+            }
+            Ok(None) => None,
+            Err((path, diff_edit::SaveError::Changed)) => {
+                Some(diff_view::Action::SaveConflict(path))
+            }
+            Err((_, diff_edit::SaveError::Io(e))) => {
+                self.diff_notice(tab, (i18n::t().chrome.diff_save_failed)(&e), 4);
+                None
+            }
+        }
+    }
+
+    /// ⌘S no escribió `path` (absoluta) porque cambió en el disco: pregunta si sobrescribir,
+    /// descartar lo nuestro o dejarlo como está.
+    fn ask_conflict(&mut self, path: String) {
+        let Some(tab) = self.active_id() else {
+            return;
+        };
+        if matches!(self.w.overlay, overlay::Overlay::Ask { .. }) {
+            return;
+        }
+        if !matches!(self.w.overlay, overlay::Overlay::None) {
+            self.cancel_overlay();
+        }
+        let q = diff_view::Question::Changed(path);
+        self.w.overlay = overlay::Overlay::Ask {
+            sel: q.initial(),
+            q,
+            then: overlay::Then::Save(tab),
+        };
+        self.show_question();
+    }
+
+    /// Pone el aviso «hay algo sin guardar» que mira «Salir» (`macos::install_quit_guard`).
+    /// Al principio de `logic` y al final de `ui`: lo escrito o guardado en esta pasada cuenta
+    /// ya, sin esperar a la siguiente.
+    fn sync_unsaved(&self) {
+        macos::set_unsaved(self.diff_tabs.values().any(|st| st.has_unsaved()));
+    }
+
+    /// `e` cayó en un archivo que cambió en el disco desde el diff que se ve: lo dice en el pie
+    /// y pide el diff en el acto (con él ya se puede editar).
+    fn diff_stale(&mut self) {
+        if let Some(tab) = self.active_id() {
+            self.diff_notice(tab, i18n::t().chrome.diff_edit_stale.to_string(), 3);
+        }
+        self.w.diff_kick = true;
+        self.w.ctx.request_repaint();
+    }
+
+    /// Aviso en el pie del panel de cambios de la pestaña `tab` durante `secs` segundos.
+    fn diff_notice(&mut self, tab: u64, text: String, secs: u64) {
+        self.w.diff_note = Some((tab, text, Instant::now() + Duration::from_secs(secs)));
+    }
+
+    /// `c` del panel: abre el campo de comentario si la pestaña activa tiene un agente al
+    /// que pegárselo; si no, lo dice el pie 3 s.
+    fn diff_open_comment(&mut self, ctx: &egui::Context) {
+        let Some(s) = self.w.sessions.get(self.w.active) else {
+            return;
+        };
+        let (tab, agent) = (s.id, s.agent.is_some());
+        if !agent {
+            self.diff_notice(tab, i18n::t().chrome.diff_no_agent.to_string(), 3);
+        } else if let Some(st) = self.diff_state() {
+            st.open_comment();
+        }
+        ctx.request_repaint();
+    }
+
+    /// Enter en el campo de comentario: pega en la pestaña activa `ruta:N comentario` (ver
+    /// `diff_view::comment_text`). Con pegado entre corchetes acaba en `\n`, así varios
+    /// comentarios quedan en líneas aparte del prompt; sin él, en un espacio (un `\n` lo
+    /// enviaría).
+    fn diff_comment(&mut self, comment: &str) {
+        let Some((_, _, d)) = self.w.diff_shown.clone() else {
+            return;
+        };
+        let Some(cwd) = self.w.sessions.get(self.w.active).map(|s| s.cwd.clone()) else {
+            return;
+        };
+        let Some(st) = self.diff_state() else {
+            return;
+        };
+        let sel = st.selection();
+        let Some(text) = diff_view::comment_text(&d, st.rows(&d), sel, &cwd, comment) else {
+            return;
+        };
+        let Some(s) = self.w.sessions.get_mut(self.w.active) else {
+            return;
+        };
+        // El agente pudo irse mientras se escribía: no se pega en el shell.
+        if s.agent.is_none() {
+            let tab = s.id;
+            self.diff_notice(tab, i18n::t().chrome.diff_no_agent.to_string(), 3);
+            // Lo escrito no se pierde: el próximo `c` lo trae.
+            if let Some(st) = self.diff_state() {
+                st.set_draft(comment.to_string());
+            }
+            return;
+        }
+        let end = if s.bracketed() { "\n" } else { " " };
+        s.paste(&format!("{text}{end}"));
+    }
+
+    /// Pide el diff de la pestaña activa y lo deja listo para dibujar: lo que hay, y la rama.
+    /// Con un resultado nuevo, la selección se ancla a la misma línea; mientras se calcula
+    /// el de la misma carpeta, se sigue viendo el anterior.
+    fn diff_poll(&mut self, ctx: &egui::Context) -> (diff::Loaded, Option<String>) {
+        // `diff_shown` es siempre de la pestaña activa: nunca se ancla una con el de otra.
+        self.diff_follow();
+        let Some(s) = self.w.sessions.get_mut(self.w.active) else {
+            return (diff::Loaded::Pending, None);
+        };
+        let cwd = s.cwd.clone();
+        let edge = (s.id, cwd.clone(), s.busy);
+        let (activity, git_activity) = (s.activity, s.git_activity());
+        // Solo en los bordes (abrir, otra pestaña u otra carpeta, el agente acaba): una
+        // consulta forzada por cuadro lanzaría un hilo por cuadro.
+        let urgent = match &self.w.diff_edge {
+            None => true,
+            Some((id, dir, busy)) => *id != edge.0 || *dir != edge.1 || (*busy && !edge.2),
+        } || std::mem::take(&mut self.w.diff_kick);
+        self.w.diff_edge = Some(edge);
+        let branch = self
+            .w
+            .git
+            .info(ctx, &cwd, git_activity)
+            .map(|i| i.branch)
+            .filter(|b| !b.is_empty());
+        let (loaded, version) = self.w.diff_watch.get(ctx, &cwd, activity, urgent);
+        // Llegó un diff pedido después del último `s`: ya se puede pulsar otro.
+        if self
+            .w
+            .diff_wait
+            .is_some_and(|w| self.w.diff_watch.seen() > w)
+        {
+            self.w.diff_wait = None;
+        }
+        let loaded = match loaded {
+            diff::Loaded::Ready(d) => {
+                let seen = self.w.diff_shown.as_ref().map(|(_, v, _)| *v);
+                // Un guardado espera su diff (`State::held_since`) y ya llegó una consulta
+                // posterior: se vuelve a mezclar aunque el diff sea el mismo (no sube la
+                // versión), o el archivo se quedaría congelado.
+                let watched = self.w.diff_watch.seen();
+                let held = self
+                    .diff_ref()
+                    .and_then(|st| st.held_since(&d.root))
+                    .is_some_and(|l| watched > l);
+                let d = match &self.w.diff_shown {
+                    Some((_, _, shown)) if seen == Some(version) && !held => shown.clone(),
+                    _ => {
+                        // Los archivos con cambios sin guardar no cambian (`State::merge`).
+                        // Las anclas se toman con el diff viejo, con el que se construyeron
+                        // las filas: la misma línea elegida y la misma vista en pantalla.
+                        let old = self.w.diff_shown.take().map(|(_, _, old)| old);
+                        let seen = self.w.diff_watch.seen();
+                        let d = match self.diff_state() {
+                            Some(st) => {
+                                let d = st.merge(d, seen);
+                                st.replace(old.as_deref(), &d);
+                                d
+                            }
+                            None => d,
+                        };
+                        self.w.diff_shown = Some((cwd, version, d.clone()));
+                        d
+                    }
+                };
+                diff::Loaded::Ready(d)
+            }
+            diff::Loaded::Pending => match &self.w.diff_shown {
+                Some((dir, _, d)) if *dir == cwd => diff::Loaded::Ready(d.clone()),
+                _ => diff::Loaded::Pending,
+            },
+            diff::Loaded::NotRepo => diff::Loaded::NotRepo,
+        };
+        (loaded, branch)
     }
 
     fn select(&mut self, i: usize) {
@@ -1556,7 +2247,13 @@ impl App {
                 let cwd = self.w.sessions.get(self.w.active).map(|s| s.cwd.clone());
                 self.new_tab(ctx, cwd);
             }
-            Cmd::CloseTab => self.close_tab(self.w.active),
+            Cmd::CloseTab => {
+                if let Some(id) = self.active_id()
+                    && self.guard(&[id], overlay::Then::CloseTab(id))
+                {
+                    self.close_tab(self.w.active);
+                }
+            }
             Cmd::NewWindow => {
                 let cwd = self.w.sessions.get(self.w.active).map(|s| s.cwd.clone());
                 self.new_window(cwd);
@@ -1616,12 +2313,18 @@ impl App {
             Cmd::PrevAgent => self.step_agent(false),
             Cmd::JumpFinished => self.jump_finished(),
             Cmd::TogglePanel => {
-                let open = !(self.show_agents || self.show_ports || self.show_procs);
+                // Puertos o Procesos tapados por el panel de cambios cuentan como cerrados.
+                let open = !(self.show_agents || self.ports_visible() || self.procs_visible());
                 self.show_agents = open;
                 self.show_ports = open;
                 self.show_procs = false;
+                if open {
+                    self.set_diff(false);
+                }
             }
-            Cmd::ToggleProcs => self.show_procs = !self.show_procs,
+            Cmd::ToggleProcs => self.toggle_procs(),
+            Cmd::ToggleDiff => self.set_diff(!self.diff_open()),
+            Cmd::FocusDiff => self.focus_diff(),
             Cmd::ToggleAgents => self.show_agents = !self.show_agents,
             Cmd::SearchAgents => {
                 self.show_agents = true;
@@ -1634,7 +2337,7 @@ impl App {
                 edit.cursor.set_char_range(Some(all));
                 edit.store(ctx, id);
             }
-            Cmd::TogglePorts => self.show_ports = !self.show_ports,
+            Cmd::TogglePorts => self.toggle_ports(),
             Cmd::FontBigger => self.zoom = (self.zoom + 1.0).min(24.0),
             Cmd::FontSmaller => self.zoom = (self.zoom - 1.0).max(6.0 - self.cfg.font_size),
             Cmd::FontReset => self.zoom = 0.0,
@@ -1670,7 +2373,7 @@ impl App {
                     &["-t".into(), config::path().display().to_string()],
                 );
             }
-            Cmd::Restart => self.restart(),
+            Cmd::Restart => self.quit(true),
             Cmd::History => {
                 if matches!(self.w.overlay, overlay::Overlay::History { .. }) {
                     self.cancel_overlay();
@@ -1722,7 +2425,26 @@ impl App {
         }
         match step {
             Some(debug::Step::Type(text)) => {
-                if let Some(s) = self.w.sessions.get_mut(self.w.active) {
+                // Con el panel editando, lo escrito va a él como del teclado (Enter, `\n`).
+                if self.diff_ref().is_some_and(|st| st.focus && st.editing()) {
+                    for (i, piece) in text.split('\r').enumerate() {
+                        if i > 0 {
+                            for pressed in [true, false] {
+                                self.script_pointer.push(egui::Event::Key {
+                                    key: egui::Key::Enter,
+                                    physical_key: None,
+                                    pressed,
+                                    repeat: false,
+                                    modifiers: egui::Modifiers::NONE,
+                                });
+                            }
+                        }
+                        if !piece.is_empty() {
+                            self.script_pointer
+                                .push(egui::Event::Text(piece.to_string()));
+                        }
+                    }
+                } else if let Some(s) = self.w.sessions.get_mut(self.w.active) {
                     s.input(text.into_bytes());
                 }
             }
@@ -1734,7 +2456,7 @@ impl App {
             Some(debug::Step::Shot(path)) => {
                 ctx.request_screenshot(move |image| debug::save_bmp(&path, &image))
             }
-            Some(debug::Step::Procs) => self.show_procs = !self.show_procs,
+            Some(debug::Step::Procs) => self.toggle_procs(),
             Some(debug::Step::Agents(what)) => {
                 let (kind, arg) = what.split_once(' ').unwrap_or((what.as_str(), ""));
                 match kind {
@@ -1754,7 +2476,8 @@ impl App {
                     _ => eprintln!("guion: agents {what}?"),
                 }
             }
-            Some(debug::Step::Ports) => self.show_ports = !self.show_ports,
+            Some(debug::Step::Ports) => self.toggle_ports(),
+            Some(debug::Step::Diff(what)) => self.script_diff(ctx, &what),
             Some(debug::Step::Hover) => self.force_hover = !self.force_hover,
             Some(debug::Step::KillPort(port)) => {
                 let pid = self
@@ -1952,10 +2675,23 @@ impl App {
                     }
                 }
             },
-            Some(debug::Step::Quit) => {
-                for w in self.windows() {
-                    w.ctx.send_viewport_cmd(ViewportCommand::Close);
+            // Como ⌘Q: pregunta si hay cambios sin guardar.
+            Some(debug::Step::Quit) => self.quit(false),
+            Some(debug::Step::Answer(what)) => {
+                let a = match what.as_str() {
+                    "save" => diff_view::Answer::Save,
+                    "discard" => diff_view::Answer::Discard,
+                    "cancel" => diff_view::Answer::Cancel,
+                    "overwrite" => diff_view::Answer::Overwrite,
+                    _ => {
+                        eprintln!("guion: answer {what}?");
+                        return;
+                    }
+                };
+                if !matches!(self.w.overlay, overlay::Overlay::Ask { .. }) {
+                    eprintln!("guion: answer {what}? (sin pregunta)");
                 }
+                self.answer(ctx, a);
             }
             Some(debug::Step::Wait(_)) | None => {}
         }
@@ -1998,7 +2734,7 @@ impl App {
         // siendo la activa, se «uniría» a él en vez de a la terminal.
         let term = self.w.term_rect;
         let side_left = if self.cfg.agents_on_right()
-            && (self.show_ports || self.show_procs)
+            && (self.show_ports || self.show_procs || self.diff_ref().is_some_and(|d| !d.full))
             && term.is_positive()
         {
             term.left() - full.left()
@@ -2415,9 +3151,11 @@ impl App {
             (ports_btn, Section::Ports, i18n::t().chrome.ports_hint),
         ] {
             let resp = ui.interact(rect, ui.scope_id().with(("section", hint)), Sense::click());
+            // Tapado por el panel de cambios de la pestaña activa cuenta como apagado: el botón
+            // no se enciende y un clic lo muestra (ver `toggle_ports`).
             let on = match section {
-                Section::Ports => self.show_ports,
-                Section::Processes => self.show_procs,
+                Section::Ports => self.ports_visible(),
+                Section::Processes => self.procs_visible(),
             };
             let p = ui.painter();
             if on {
@@ -2435,6 +3173,9 @@ impl App {
                 match section {
                     Section::Ports => self.show_ports = !on,
                     Section::Processes => self.show_procs = !on,
+                }
+                if !on {
+                    self.set_diff(false);
                 }
             }
             resp.on_hover_text(hint);
@@ -2541,7 +3282,10 @@ impl App {
         {
             s.color = color;
         }
-        if let Some(i) = close {
+        if let Some(i) = close
+            && let Some(id) = self.w.sessions.get(i).map(|s| s.id)
+            && self.guard(&[id], overlay::Then::CloseTab(id))
+        {
             self.close_tab(i);
         }
         if let Some(i) = rename {
@@ -2553,7 +3297,7 @@ impl App {
             self.new_tab(&ctx, cwd);
         }
         if restart {
-            self.restart();
+            self.quit(true);
         }
         if upgrade {
             self.start_upgrade(&ctx);
@@ -2996,6 +3740,8 @@ impl shell::App for App {
     }
 
     fn window_opened(&mut self, win: WindowId, ctx: &egui::Context) {
+        // La clase del delegado de winit ya está registrada (el bucle existe).
+        macos::install_quit_guard();
         ctx.set_theme(egui::Theme::Dark);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         install_fonts(ctx, &self.cfg);
@@ -3057,6 +3803,10 @@ impl shell::App for App {
         };
         if self.front == Some(win) {
             self.front = self.cur;
+        }
+        // Sus paneles de cambios se sueltan con ellas.
+        for id in gone.iter().flat_map(|g| g.sessions.iter().map(|s| s.id)) {
+            self.diff_tabs.remove(&id);
         }
         // Sus pestañas quedan apuntadas para ⌘⇧T y sus procesos terminan al soltar `gone`.
         // Si era la última, la aplicación sale.
@@ -3163,6 +3913,17 @@ impl shell::App for App {
 
     fn logic(&mut self, win: WindowId, ctx: &egui::Context) {
         self.enter(win);
+        // «Salir» (⌘Q, el Dock, cerrar sesión) mira esto antes de dejar salir.
+        self.sync_unsaved();
+        // Cerrar la ventana (botón rojo, ⌘⇧W, el guion) con cambios sin guardar en alguna de
+        // sus pestañas: se cancela el cierre y se pregunta. Tras «Guardar» o «Descartar» la
+        // pregunta vuelve a pedir el cierre, que ya pasa.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let ids = self.then_ids(overlay::Then::CloseWindow);
+            if !self.guard(&ids, overlay::Then::CloseWindow) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+        }
         self.w.focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if self.w.focused {
             self.front = Some(win);
@@ -3183,6 +3944,10 @@ impl shell::App for App {
 
         if front {
             self.run_script(ctx);
+            // Se pidió salir con cambios sin guardar: `terminate:` se canceló; se pregunta.
+            if macos::take_quit_request() {
+                self.quit(false);
+            }
         }
         self.check_update(ctx);
 
@@ -3266,7 +4031,20 @@ impl shell::App for App {
 
         let before = self.w.sessions.len();
         let active_id = self.w.sessions.get(self.w.active).map(|s| s.id);
-        self.w.sessions.retain(|s| !s.exited);
+        // Una pestaña cuyo shell terminó se cierra, salvo si su panel tiene cambios sin
+        // guardar: se queda (con un aviso en el pie) hasta que se guarden o descarten, o
+        // hasta cerrarla, que pregunta.
+        let exited: Vec<u64> = self
+            .w
+            .sessions
+            .iter()
+            .filter(|s| s.exited && !diff_view::keeps_tab(&self.diff_tabs, s.id))
+            .map(|s| s.id)
+            .collect();
+        for &id in &exited {
+            self.diff_forget(id);
+        }
+        self.w.sessions.retain(|s| !exited.contains(&s.id));
         if self.w.sessions.len() != before {
             self.w.active = active_id
                 .and_then(|id| self.w.sessions.iter().position(|s| s.id == id))
@@ -3398,6 +4176,7 @@ impl shell::App for App {
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
         if self.w.sessions.is_empty() {
+            self.sync_unsaved();
             return;
         }
         // Archivos soltados desde Finder (o una captura arrastrada): se pegan sus rutas,
@@ -3453,10 +4232,16 @@ impl shell::App for App {
             .frame(egui::Frame::new())
             .show(ui, |ui| self.tab_bar(ui));
 
-        if !self.show_procs {
+        // La pestaña activa pudo cambiar (también en la barra de este cuadro): el panel de
+        // cambios pasa a ser el suyo antes de decidir qué ocupa el hueco lateral.
+        self.diff_follow();
+        // El diff de la pestaña activa ocupa el hueco; Puertos y Procesos siguen abiertos
+        // detrás y vuelven al dejarlo (en otra pestaña o ampliado).
+        let side = self.ports_visible() || self.procs_visible();
+        if !self.show_procs || !side {
             self.w.search_focus = false;
         }
-        if self.show_ports || self.show_procs {
+        if side {
             // Puertos y Procesos, bajo la barra, en el lado contrario al de los agentes.
             let panel = if agents_right {
                 egui::Panel::left("side")
@@ -3479,6 +4264,127 @@ impl shell::App for App {
         }
 
         let metrics = self.metrics(&ctx);
+        // Panel de revisión: en el mismo hueco que Puertos y Procesos o, ampliado, en el de
+        // la terminal (que sigue recibiendo la salida de la pestaña).
+        let diff_font = FontId::new(metrics.font.size - 1.0, metrics.font.family.clone());
+        // Acabó un `s` (su hilo despertó la ventana): el índice cambió, así que se pide el diff
+        // ya; si git falló, el pie lo dice 4 s.
+        if let Some((tab, r)) = self
+            .w
+            .diff_op
+            .as_ref()
+            .and_then(|(tab, op)| Some((*tab, op.lock().unwrap().take()?)))
+        {
+            self.w.diff_op = None;
+            self.w.diff_kick = true;
+            self.w.diff_wait = Some(diff::launched());
+            let t = &i18n::t().chrome;
+            let note = match r {
+                Ok(()) => None,
+                Err(diff::StageError::Stale) => Some(t.diff_index_changed.to_string()),
+                Err(diff::StageError::Conflict) => Some(t.diff_conflict_notice.to_string()),
+                Err(diff::StageError::Git(e)) => {
+                    Some((t.diff_stage_failed)(e.lines().next().unwrap_or_default()))
+                }
+            };
+            if let Some(note) = note {
+                self.diff_notice(tab, note, 4);
+            }
+        }
+        // El aviso del pie, mientras dure y solo en el panel de su pestaña: un solo cuadro
+        // pedido para cuando caduque.
+        let now = Instant::now();
+        let active_tab = self.active_id();
+        let diff_note = match &self.w.diff_note {
+            Some((tab, text, until)) if *until > now => {
+                ctx.request_repaint_after(*until - now);
+                (Some(*tab) == active_tab).then(|| text.clone())
+            }
+            _ => {
+                self.w.diff_note = None;
+                None
+            }
+        }
+        // El shell de la pestaña terminó y se queda por sus cambios sin guardar: lo dice el
+        // pie mientras no haya otro aviso.
+        .or_else(|| {
+            self.w
+                .sessions
+                .get(self.w.active)
+                .filter(|s| s.exited)
+                .map(|_| i18n::t().chrome.diff_shell_exited.to_string())
+        });
+        let diff_loaded = if self.diff_open() {
+            Some(self.diff_poll(&ctx))
+        } else {
+            // Cerrado en la pestaña activa: al abrirlo se pide el diff en el acto. En el primer
+            // cuadro así, la ventana suelta lo que guardaba (el último diff y el de su hilo);
+            // el estado de la pestaña ya se soltó al cerrar (`set_diff`). El panel cerrado no
+            // cuesta memoria.
+            if self.w.diff_edge.take().is_some() || self.w.diff_shown.is_some() {
+                self.w.diff_shown = None;
+                self.w.diff_watch = diff::Watch::new();
+            }
+            None
+        };
+        let diff_full = self.diff_ref().is_some_and(|d| d.full);
+        let mut diff_action = diff_view::Action::None;
+        // Nadie más tiene el teclado: ni un cuadro abierto ni un campo de texto de egui. Los
+        // buscadores se miran además por su marca, que sigue puesta en el cuadro en que
+        // sueltan el foco (Enter y Esc aún son suyos; ver `agents_panel`).
+        let diff_free = self.w.overlay == overlay::Overlay::None
+            && !self.w.agents_search_focus
+            && !self.w.search_focus
+            && ctx.memory(|m| m.focused().is_none_or(|id| id == diff_view::keys_id()));
+        let mut diff_rect = None;
+        if let Some((loaded, branch)) = diff_loaded.as_ref().filter(|_| !diff_full)
+            && let Some(id) = self.active_id()
+            && let Some(st) = self.diff_tabs.get_mut(&id)
+        {
+            let panel = if agents_right {
+                egui::Panel::left("diff")
+            } else {
+                egui::Panel::right("diff")
+            };
+            let shown = panel
+                .default_size(520.0)
+                .size_range(320.0..=1200.0)
+                .resizable(true)
+                .frame(egui::Frame::new().fill(pal.panel))
+                .show(ui, |ui| {
+                    diff_action = diff_view::show(
+                        ui,
+                        &pal,
+                        st,
+                        loaded,
+                        branch.as_deref(),
+                        &diff_font,
+                        diff_free,
+                        diff_note.as_deref(),
+                    );
+                });
+            diff_rect = Some(shown.response.rect);
+        }
+        // Un clic fuera del panel (la terminal, la barra de pestañas, el panel de agentes…)
+        // le quita el teclado: si no, lo que se escribe después no iría a ninguna parte.
+        let clicked_out = diff_rect.is_some_and(|rect| {
+            ctx.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))
+            })
+        });
+        let mut diff_focus = false;
+        if let Some(st) = self.diff_state() {
+            if clicked_out {
+                st.focus = false;
+            }
+            // Ampliado tapa la terminal: si el panel pierde el foco por cualquier camino,
+            // vuelve a su hueco para que las teclas nunca vayan a una terminal que no se ve.
+            if !st.focus {
+                st.full = false;
+            }
+            diff_focus = st.focus;
+        }
         let focused = self.w.focused;
         if !self.show_agents {
             self.w.agents_search_focus = false;
@@ -3488,7 +4394,7 @@ impl shell::App for App {
         // el historial. Se mira la memoria de egui, que sigue abierta entre cuadros, y también
         // si lo estaba al empezar este (la tecla que lo cerró tampoco es para la terminal).
         let menu_open = menu_was_open || egui::Popup::is_any_open(&ctx);
-        let typing = self.w.search_focus || self.w.agents_search_focus || menu_open;
+        let typing = self.w.search_focus || self.w.agents_search_focus || diff_focus || menu_open;
         if !typing && self.w.overlay == overlay::Overlay::None {
             self.suggest_key(&ctx);
             self.history_key(&ctx);
@@ -3517,7 +4423,28 @@ impl shell::App for App {
             .frame(egui::Frame::new().fill(fade(pal.bg, opacity)))
             .show(ui, |ui| {
                 self.w.term_rect = ui.max_rect();
-                if let Some(s) = self.w.sessions.get_mut(self.w.active) {
+                let full_diff = diff_loaded
+                    .as_ref()
+                    .filter(|_| diff_full)
+                    .zip(self.w.sessions.get(self.w.active).map(|s| s.id))
+                    .and_then(|(l, id)| Some((l, self.diff_tabs.get_mut(&id)?)));
+                if let Some(((loaded, branch), st)) = full_diff {
+                    ui.painter().rect_filled(ui.max_rect(), 0.0, pal.panel);
+                    diff_action = diff_view::show(
+                        ui,
+                        &pal,
+                        st,
+                        loaded,
+                        branch.as_deref(),
+                        &diff_font,
+                        diff_free,
+                        diff_note.as_deref(),
+                    );
+                } else if let Some(s) = self.w.sessions.get_mut(self.w.active) {
+                    // Con el teclado en el panel de cambios, el cursor de la terminal se pinta
+                    // como sin foco (hueco, sin parpadeo ni cuadros); al volver, parpadea de
+                    // nuevo `BLINK_STOP` para encontrarlo (`cursor_woke`).
+                    let focused = focused && !diff_focus;
                     let key = (s.id, focused);
                     if view::cursor_woke(self.w.cursor_key.replace(key), key) {
                         s.wake_cursor();
@@ -3525,7 +4452,7 @@ impl shell::App for App {
                     if let Some((_, info)) = &chips {
                         s.stamp_prompt(
                             info.as_ref().map(|i| i.branch.as_str()),
-                            info.as_ref().and_then(|i| i.changes),
+                            info.as_ref().and_then(|i| i.changes_text()).as_deref(),
                         );
                     }
                     quiet = view::show(ui, s, &pal, &metrics, focused, keyboard, chips.is_some());
@@ -3568,8 +4495,75 @@ impl shell::App for App {
                 }
             });
 
+        // Lo que pide el panel; guardar puede acabar en un conflicto, que se atiende igual.
+        let mut next = Some(diff_action);
+        while let Some(action) = next.take() {
+            match action {
+                diff_view::Action::Close => self.set_diff(false),
+                diff_view::Action::ToggleFull => {
+                    if let Some(st) = self.diff_state() {
+                        st.full = !st.full;
+                        st.focus |= st.full;
+                    }
+                }
+                diff_view::Action::Stage(op) => self.diff_stage(op),
+                diff_view::Action::OpenComment => self.diff_open_comment(&ctx),
+                diff_view::Action::Comment(text) => self.diff_comment(&text),
+                diff_view::Action::CantEdit => {
+                    if let Some(tab) = self.active_id() {
+                        self.diff_notice(tab, i18n::t().chrome.diff_cant_edit.to_string(), 3);
+                    }
+                }
+                diff_view::Action::StaleEdit => self.diff_stale(),
+                diff_view::Action::Save => next = self.diff_save(),
+                diff_view::Action::SaveConflict(path) => self.ask_conflict(path),
+                diff_view::Action::Copied(n) => {
+                    if let Some(tab) = self.active_id() {
+                        self.diff_notice(tab, (i18n::t().chrome.diff_copied)(n), 2);
+                    }
+                }
+                diff_view::Action::NoText => {
+                    if let Some(tab) = self.active_id() {
+                        self.diff_notice(tab, i18n::t().chrome.diff_no_text.to_string(), 3);
+                    }
+                }
+                diff_view::Action::None => {}
+            }
+        }
+        // ⌘Z dejó un archivo sin cambios: su diff estuvo congelado mientras los tuvo (el agente
+        // pudo escribirlo entretanto). Diff en el acto y se vuelve a mezclar aunque llegue igual.
+        if self
+            .diff_state()
+            .is_some_and(diff_view::State::take_remerge)
+        {
+            self.w.diff_kick = true;
+            if let Some((_, version, _)) = &mut self.w.diff_shown {
+                *version = u64::MAX;
+            }
+            ctx.request_repaint();
+        }
+        // La ventana de composición del sistema (acentos, emoji) va al cursor del panel
+        // mientras se edita; la terminal, que se pinta después del panel, la puso en el suyo.
+        if let Some(caret) = self
+            .diff_ref()
+            .filter(|st| st.focus && st.editing())
+            .and_then(|st| st.caret)
+        {
+            ctx.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect: caret,
+                    cursor_rect: caret,
+                    should_interrupt_composition: false,
+                })
+            });
+        }
         if let Some((chip, rect)) = chip_clicked {
-            self.open_picker(&ctx, chip, rect.left_bottom());
+            if chip == session::CHIP_CHANGES {
+                self.set_diff(true);
+            } else {
+                self.open_picker(&ctx, chip, rect.left_bottom());
+            }
         }
 
         // Los puntos de un agente trabajando los anima Core Animation sin pedir cuadros
@@ -3603,6 +4597,7 @@ impl shell::App for App {
         if let Some(t) = tick_for(egui_ring, any_busy, ring::clock(), focused) {
             ctx.request_repaint_after(t);
         }
+        self.sync_unsaved();
     }
 }
 
@@ -3715,22 +4710,35 @@ fn prompt_chips(
     let h = full.height();
     // El mismo tamaño que el texto de la terminal (la caja mide una fila, así que cabe).
     let font = FontId::new(font_size.min(h * 0.8), FontFamily::Name("term-bold".into()));
-    let chips: Vec<(Icon, String, Color32)> = parts
+    // Cada caja lleva su texto en trozos de un color (los cambios: «± N», «+A» y «−B»).
+    type Segs = Vec<(String, Color32)>;
+    let chips: Vec<(Icon, Segs)> = parts
         .iter()
         .map(|(kind, text)| match *kind {
-            session::CHIP_BRANCH => (Icon::Branch, text.clone(), pal.done),
-            session::CHIP_HOST => (Icon::Person, text.clone(), pal.accent),
+            session::CHIP_BRANCH => (Icon::Branch, vec![(text.clone(), pal.done)]),
+            session::CHIP_HOST => (Icon::Person, vec![(text.clone(), pal.accent)]),
             session::CHIP_CHANGES => {
-                let color = if text == "0" { pal.muted } else { pal.ansi[3] };
-                (Icon::None, format!("± {text}"), color)
+                let mut words = text.split(' ');
+                let n = words.next().unwrap_or("");
+                let color = if n == "0" { pal.muted } else { pal.ansi[3] };
+                let mut segs: Segs = vec![(format!("\u{b1} {n}"), color)];
+                for w in words {
+                    let color = if w.starts_with('+') {
+                        pal.done
+                    } else {
+                        pal.ansi[1]
+                    };
+                    segs.push((w.to_string(), color));
+                }
+                (Icon::None, segs)
             }
-            _ => (Icon::Folder, text.clone(), pal.fg),
+            _ => (Icon::Folder, vec![(text.clone(), pal.fg)]),
         })
         .collect();
     let mut x = full.left();
     // La carpeta se recorta por el inicio si no cabe; las demás cajas tienen prioridad.
     let others: f32 = chips.len().saturating_sub(1) as f32 * 120.0;
-    for (icon, text, color) in chips {
+    for (icon, segs) in chips {
         let icon_w = if matches!(icon, Icon::None) {
             0.0
         } else {
@@ -3740,8 +4748,16 @@ fn prompt_chips(
             Icon::Folder => (full.right() - x - others - icon_w - 30.0).max(60.0),
             _ => 220.0,
         };
-        let galley = elided(ui.ctx(), &text, &font, color, max_w);
-        let w = 9.0 + icon_w + galley.size().x + 9.0;
+        // Los trozos de una caja (los cambios) van separados por un espacio.
+        let gap = 6.0;
+        let galleys: Vec<_> = segs
+            .iter()
+            .map(|(text, color)| elided(ui.ctx(), text, &font, *color, max_w))
+            .collect();
+        let text_w = galleys.iter().map(|g| g.size().x).sum::<f32>()
+            + gap * galleys.len().saturating_sub(1) as f32;
+        let color = segs[0].1;
+        let w = 9.0 + icon_w + text_w + 9.0;
         let rect = Rect::from_min_size(Pos2::new(x, full.top()), Vec2::new(w, h));
         if rect.right() > full.right() {
             break;
@@ -3749,7 +4765,8 @@ fn prompt_chips(
         let button = match icon {
             Icon::Folder => Some(session::CHIP_DIR),
             Icon::Branch => Some(session::CHIP_BRANCH),
-            Icon::Person | Icon::None => None,
+            Icon::None => Some(session::CHIP_CHANGES),
+            Icon::Person => None,
         }
         .filter(|_| live);
         let hovered = button.is_some_and(|chip| {
@@ -3792,14 +4809,16 @@ fn prompt_chips(
             }
             Icon::None => {}
         }
-        p.galley(
-            Pos2::new(
-                rect.left() + 9.0 + icon_w,
-                rect.center().y - galley.size().y / 2.0,
-            ),
-            galley,
-            color,
-        );
+        let mut tx = rect.left() + 9.0 + icon_w;
+        for (galley, (_, seg_color)) in galleys.into_iter().zip(&segs) {
+            let width = galley.size().x;
+            p.galley(
+                Pos2::new(tx, rect.center().y - galley.size().y / 2.0),
+                galley,
+                *seg_color,
+            );
+            tx += width + gap;
+        }
         x = rect.right() + 6.0;
     }
     clicked
@@ -4436,6 +5455,10 @@ enum Icon {
     Copy,
     Trash,
     Refresh,
+    /// Ampliar (⤢): dos flechas en diagonal hacia fuera.
+    Expand,
+    /// Cerrar (✕).
+    Close,
 }
 
 /// Botón pequeño con un icono dibujado. Devuelve (pulsado, puntero encima).
@@ -4488,6 +5511,15 @@ fn icon_button(
             p.add(path(&[(-5.0, -4.0), (5.0, -4.0)]));
             p.add(path(&[(-1.5, -6.0), (1.5, -6.0)]));
             p.add(path(&[(-4.0, -4.0), (-3.5, 5.5), (3.5, 5.5), (4.0, -4.0)]));
+        }
+        Icon::Expand => {
+            p.add(path(&[(-4.5, 4.5), (4.5, -4.5)]));
+            p.add(path(&[(0.5, -4.5), (4.5, -4.5), (4.5, -0.5)]));
+            p.add(path(&[(-4.5, 0.5), (-4.5, 4.5), (-0.5, 4.5)]));
+        }
+        Icon::Close => {
+            p.add(path(&[(-4.0, -4.0), (4.0, 4.0)]));
+            p.add(path(&[(4.0, -4.0), (-4.0, 4.0)]));
         }
         Icon::Refresh => {
             let r = 5.0;

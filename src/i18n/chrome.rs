@@ -62,6 +62,61 @@ pub struct T {
     /// Pista del control de detener: «Detener proceso (pid 42)».
     pub stop_pid: fn(i32) -> String,
 
+    // Panel de revisión de cambios (diff).
+    /// «21 archivos», en la cabecera.
+    pub diff_files: fn(usize) -> String,
+    /// «37 líneas sin cambios», en un tramo plegado.
+    pub diff_unchanged: fn(u32) -> String,
+    pub diff_big: &'static str,
+    pub diff_binary: &'static str,
+    /// Archivo que no se lee: sin seguir y de más de 1 MB, fuera de los topes o un enlace; y
+    /// los tramos de un archivo de más de 1 MB, que no se abren.
+    pub diff_unread: &'static str,
+    pub diff_not_repo: &'static str,
+    pub diff_clean: &'static str,
+    pub diff_loading: &'static str,
+    /// Pie con las teclas del panel.
+    pub diff_keys: &'static str,
+    /// Pie con las teclas mientras se edita una línea.
+    pub diff_edit_keys: &'static str,
+    /// Cabecera de un archivo con cambios sin guardar (tras `+N −M`).
+    pub diff_unsaved: &'static str,
+    /// Aviso del pie cuando `e` (o el doble clic) cae en algo que no se puede editar.
+    pub diff_cant_edit: &'static str,
+    /// `y` o ⌘C en el panel de cambios: cuántas líneas se copiaron.
+    pub diff_copied: fn(usize) -> String,
+    /// ⌘V editando con algo que no es texto (una imagen) en el portapapeles.
+    pub diff_no_text: &'static str,
+    /// Aviso del pie cuando `e` (o el doble clic) cae en un archivo que cambió en el disco
+    /// desde el diff que se ve: se espera al diff nuevo.
+    pub diff_edit_stale: &'static str,
+    /// Aviso del pie cuando ⌘S (o «Guardar»/«Sobrescribir» de una pregunta) falla: «No se pudo guardar: <error>».
+    pub diff_save_failed: fn(&str) -> String,
+    /// Pie del panel de una pestaña cuyo shell terminó con cambios sin guardar.
+    pub diff_shell_exited: &'static str,
+    /// Aviso del pie cuando `s` se pulsa en un archivo con cambios sin guardar.
+    pub diff_save_first: &'static str,
+    /// Cabecera de un archivo con todas sus líneas cambiadas en el índice.
+    pub diff_staged: &'static str,
+    /// Cabecera de un archivo con unas líneas en el índice y otras no.
+    pub diff_partial: &'static str,
+    /// Cabecera de un archivo en conflicto (sin fusionar).
+    pub diff_conflict: &'static str,
+    /// Aviso del pie cuando `s` se pulsa en un archivo en conflicto.
+    pub diff_conflict_notice: &'static str,
+    /// Aviso del pie cuando `s` se hizo con un diff viejo: el índice cambió por debajo.
+    pub diff_index_changed: &'static str,
+    /// Aviso del pie cuando `s` falla: «No se pudo preparar: <primera línea del error>».
+    pub diff_stage_failed: fn(&str) -> String,
+    /// Aviso del pie cuando `c` se pulsa en una pestaña sin agente.
+    pub diff_no_agent: &'static str,
+    /// Texto gris del campo de comentario mientras está vacío.
+    pub diff_comment_hint: &'static str,
+    /// En el comentario pegado de una línea quitada: «ruta:N (línea quitada: «texto») …».
+    pub diff_removed_line: &'static str,
+    pub diff_full: &'static str,
+    pub diff_close: &'static str,
+
     // Notificación de algo que terminó.
     /// Lo que terminó si no era un agente.
     pub command: &'static str,
@@ -157,6 +212,64 @@ fn stop_pid_en(pid: i32) -> String {
     format!("Stop process (pid {pid})")
 }
 
+fn diff_files_es(n: usize) -> String {
+    match n {
+        1 => "1 archivo".to_string(),
+        n => format!("{n} archivos"),
+    }
+}
+
+fn diff_files_en(n: usize) -> String {
+    match n {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
+    }
+}
+
+fn diff_copied_es(n: usize) -> String {
+    match n {
+        1 => "Copiado: 1 línea".to_string(),
+        n => format!("Copiado: {n} líneas"),
+    }
+}
+
+fn diff_copied_en(n: usize) -> String {
+    match n {
+        1 => "Copied 1 line".to_string(),
+        n => format!("Copied {n} lines"),
+    }
+}
+
+fn diff_save_failed_es(err: &str) -> String {
+    format!("No se pudo guardar: {err}")
+}
+
+fn diff_save_failed_en(err: &str) -> String {
+    format!("Could not save: {err}")
+}
+
+fn diff_stage_failed_es(err: &str) -> String {
+    format!("No se pudo preparar: {err}")
+}
+
+fn diff_stage_failed_en(err: &str) -> String {
+    format!("Could not stage: {err}")
+}
+
+fn diff_unchanged_es(n: u32) -> String {
+    match n {
+        1 => "1 línea sin cambios".to_string(),
+        n => format!("{n} líneas sin cambios"),
+    }
+}
+
+fn diff_unchanged_en(n: u32) -> String {
+    match n {
+        1 => "1 unchanged line".to_string(),
+        n => format!("{n} unchanged lines"),
+    }
+}
+
 fn finished_title_es(what: &str) -> String {
     format!("{what} terminó")
 }
@@ -218,6 +331,36 @@ pub const ES: T = T {
     confirm_stop_pid: confirm_stop_pid_es,
     stop_pid: stop_pid_es,
 
+    diff_files: diff_files_es,
+    diff_unchanged: diff_unchanged_es,
+    diff_big: "diff grande: mostrar",
+    diff_binary: "binario",
+    diff_unread: "demasiado grande, no se lee",
+    diff_not_repo: "Esta carpeta no es un repositorio git",
+    diff_clean: "Sin cambios",
+    diff_loading: "Calculando cambios…",
+    diff_keys: "↑↓ jk desplazar   V elegir líneas   y copiar   n p cambio   ⌘↑↓ archivo   ↵ plegar/abrir   s preparar   c comentar   e editar   esc ⌘E volver a la terminal",
+    diff_edit_keys: "←→↑↓ mover   ⌘C ⌘X línea   ⌘Z deshacer   ⇧⌘Z rehacer   ⌘S guardar   esc dejar de editar",
+    diff_unsaved: "● sin guardar",
+    diff_cant_edit: "Esta línea no se puede editar",
+    diff_copied: diff_copied_es,
+    diff_no_text: "El portapapeles no tiene texto",
+    diff_edit_stale: "El archivo cambió; espera a que se actualice",
+    diff_save_failed: diff_save_failed_es,
+    diff_shell_exited: "El shell terminó; guarda o descarta los cambios",
+    diff_save_first: "Guarda el archivo antes de preparar",
+    diff_staged: "preparado",
+    diff_partial: "parcial",
+    diff_conflict: "conflicto",
+    diff_conflict_notice: "Archivo en conflicto: resuélvelo en la terminal",
+    diff_index_changed: "El índice cambió; vuelve a intentarlo",
+    diff_stage_failed: diff_stage_failed_es,
+    diff_no_agent: "Sin agente en esta pestaña",
+    diff_comment_hint: "Comentario para el agente · ↵ enviar · esc cancelar",
+    diff_removed_line: "línea quitada",
+    diff_full: "Ampliar",
+    diff_close: "Cerrar  ⌘⇧D",
+
     command: "Comando",
     finished_title: finished_title_es,
     finished_body: finished_body_es,
@@ -268,6 +411,36 @@ pub const EN: T = T {
     confirm_stop_pid: confirm_stop_pid_en,
     stop_pid: stop_pid_en,
 
+    diff_files: diff_files_en,
+    diff_unchanged: diff_unchanged_en,
+    diff_big: "large diff: show",
+    diff_binary: "binary",
+    diff_unread: "too large, not read",
+    diff_not_repo: "This folder is not a git repository",
+    diff_clean: "No changes",
+    diff_loading: "Computing changes…",
+    diff_keys: "↑↓ jk scroll   V select lines   y copy   n p change   ⌘↑↓ file   ↵ fold/open   s stage   c comment   e edit   esc ⌘E back to terminal",
+    diff_edit_keys: "←→↑↓ move   ⌘C ⌘X line   ⌘Z undo   ⇧⌘Z redo   ⌘S save   esc stop editing",
+    diff_unsaved: "● unsaved",
+    diff_cant_edit: "This line can't be edited",
+    diff_copied: diff_copied_en,
+    diff_no_text: "The clipboard has no text",
+    diff_edit_stale: "The file changed; wait for it to refresh",
+    diff_save_failed: diff_save_failed_en,
+    diff_shell_exited: "The shell exited; save or discard your changes",
+    diff_save_first: "Save the file before staging",
+    diff_staged: "staged",
+    diff_partial: "partial",
+    diff_conflict: "conflict",
+    diff_conflict_notice: "File has conflicts: resolve it in the terminal",
+    diff_index_changed: "The index changed; try again",
+    diff_stage_failed: diff_stage_failed_en,
+    diff_no_agent: "No agent in this tab",
+    diff_comment_hint: "Comment for the agent · ↵ send · esc cancel",
+    diff_removed_line: "removed line",
+    diff_full: "Expand",
+    diff_close: "Close  ⌘⇧D",
+
     command: "Command",
     finished_title: finished_title_en,
     finished_body: finished_body_en,
@@ -317,6 +490,10 @@ mod tests {
 
     #[test]
     fn plurales() {
+        assert_eq!((ES.diff_copied)(1), "Copiado: 1 línea");
+        assert_eq!((ES.diff_copied)(3), "Copiado: 3 líneas");
+        assert_eq!((EN.diff_copied)(1), "Copied 1 line");
+        assert_eq!((EN.diff_copied)(3), "Copied 3 lines");
         assert_eq!((ES.web_servers)(0), "0 servidores web");
         assert_eq!((ES.web_servers)(1), "1 servidor web");
         assert_eq!((ES.web_servers)(3), "3 servidores web");

@@ -40,7 +40,36 @@ const REMOTE_RETRY: Duration = Duration::from_millis(150);
 /// Hasta cuándo se reintenta un ⌘V que encontró el portapapeles remoto aún vacío.
 static PENDING: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Portapapeles de prueba: con `COLIBRI_SCRIPT` y `COLIBRI_CLIPBOARD`, ⌘V lee de aquí (al
+/// empezar, el texto de la variable) y lo que copia el panel de cambios se queda aquí; el del
+/// sistema no se lee ni se toca. Para probar copiar y pegar sin pisar lo del usuario.
+fn fake() -> Option<&'static Mutex<String>> {
+    static FAKE: std::sync::OnceLock<Option<Mutex<String>>> = std::sync::OnceLock::new();
+    FAKE.get_or_init(|| {
+        std::env::var_os("COLIBRI_SCRIPT")?;
+        let text = std::env::var("COLIBRI_CLIPBOARD").ok()?;
+        Some(Mutex::new(text.replace("\\n", "\n")))
+    })
+    .as_ref()
+}
+
+/// Copia `text` al portapapeles (al de prueba si lo hay, ver `fake`).
+pub fn copy(ctx: &egui::Context, text: String) {
+    match fake() {
+        Some(m) => *m.lock().unwrap_or_else(|e| e.into_inner()) = text,
+        None => ctx.copy_text(text),
+    }
+}
+
 fn read() -> Clip {
+    if let Some(m) = fake() {
+        let text = m.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        return if text.is_empty() {
+            Clip::Empty
+        } else {
+            Clip::Text(text)
+        };
+    }
     // SAFETY: mensajes a NSPasteboard con los tipos que documenta AppKit; se llama desde el
     // hilo principal (el de la interfaz).
     unsafe {

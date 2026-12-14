@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
@@ -280,5 +281,112 @@ pub fn visible_frame_at(p: egui::Pos2) -> Option<egui::Rect> {
             egui::pos2(visible.origin.x as f32, top as f32),
             egui::vec2(visible.size.width as f32, visible.size.height as f32),
         ))
+    }
+}
+
+/// Hay cambios sin guardar en el panel de cambios de alguna pestaña (`App::logic` lo pone
+/// al día en cada pasada): «Salir» espera a la pregunta.
+static UNSAVED: AtomicBool = AtomicBool::new(false);
+/// La pregunta ya dejó salir («Guardar» o «Descartar»): el `terminate:` que viene pasa.
+static QUIT_ALLOWED: AtomicBool = AtomicBool::new(false);
+/// Se pidió salir (⌘Q, el Dock, cerrar sesión) con cambios sin guardar: la ventana del
+/// frente pregunta (`take_quit_request`).
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_unsaved(unsaved: bool) {
+    UNSAVED.store(unsaved, Ordering::Relaxed);
+}
+
+/// Se pidió salir y hay que preguntar (una vez por petición).
+pub fn take_quit_request() -> bool {
+    QUIT_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+/// Lo que responde `applicationShouldTerminate:`: cancelar si hay algo sin guardar y la
+/// pregunta aún no dejó salir.
+fn cancel_quit(unsaved: bool, allowed: bool) -> bool {
+    unsaved && !allowed
+}
+
+/// `applicationShouldTerminate:` del delegado de winit: macOS lo llama con cualquier
+/// «Salir» (⌘Q, el menú, el Dock, cerrar sesión o apagar). Con cambios sin guardar
+/// responde `NSTerminateCancel` (0; al cerrar sesión, la detiene: lo que hacen los
+/// programas con documentos sin guardar) y pide la pregunta; si no, `NSTerminateNow` (1).
+/// Corre fuera de la pasada de winit: solo toca atómicos y despierta las ventanas.
+unsafe extern "C-unwind" fn should_terminate(
+    _this: *mut AnyObject,
+    _cmd: objc2::runtime::Sel,
+    _sender: *mut AnyObject,
+) -> usize {
+    if cancel_quit(
+        UNSAVED.load(Ordering::Relaxed),
+        QUIT_ALLOWED.load(Ordering::Relaxed),
+    ) {
+        QUIT_REQUESTED.store(true, Ordering::Relaxed);
+        crate::shell::wake_all();
+        0
+    } else {
+        1
+    }
+}
+
+/// Añade `applicationShouldTerminate:` al delegado de la aplicación que pone winit
+/// (`WinitApplicationDelegate`, que no lo implementa). Una vez, con el bucle ya creado
+/// (la clase se registra al crearlo). Hilo principal.
+pub fn install_quit_guard() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| unsafe {
+        let Some(cls) = objc2::runtime::AnyClass::get(c"WinitApplicationDelegate") else {
+            eprintln!("colibri: sin delegado de winit; «Salir» no preguntará");
+            return;
+        };
+        let imp: objc2::runtime::Imp = std::mem::transmute(
+            should_terminate
+                as unsafe extern "C-unwind" fn(
+                    *mut AnyObject,
+                    objc2::runtime::Sel,
+                    *mut AnyObject,
+                ) -> usize,
+        );
+        // NSUInteger (Q) applicationShouldTerminate:(id) en un objeto (@) con selector (:).
+        let added = objc2::ffi::class_addMethod(
+            cls as *const _ as *mut _,
+            sel!(applicationShouldTerminate:),
+            imp,
+            c"Q@:@".as_ptr(),
+        );
+        if !added.as_bool() {
+            eprintln!("colibri: no se pudo añadir applicationShouldTerminate:");
+        }
+    });
+}
+
+/// Sale de la aplicación como «Salir» del menú del sistema (`terminate:`), ya sin
+/// preguntar. Diferido a la siguiente vuelta del bucle: llamado dentro de la pasada de
+/// winit, `applicationWillTerminate:` entraría en su manejador ocupado y abortaría.
+pub fn terminate() {
+    QUIT_ALLOWED.store(true, Ordering::Relaxed);
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let nil: *mut AnyObject = std::ptr::null_mut();
+        let _: () = msg_send![
+            app,
+            performSelector: sel!(terminate:),
+            withObject: nil,
+            afterDelay: 0.0f64
+        ];
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::cancel_quit;
+
+    #[test]
+    fn salir_espera_a_la_pregunta_solo_con_cambios() {
+        assert!(!cancel_quit(false, false));
+        assert!(cancel_quit(true, false));
+        // Tras «Guardar» o «Descartar», el `terminate:` diferido pasa.
+        assert!(!cancel_quit(true, true));
     }
 }

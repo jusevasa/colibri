@@ -1268,7 +1268,7 @@ impl Painter {
     }
 
     /// Periodo de refresco de la pantalla de la ventana (8,3 ms con ProMotion, 16,7 a 60 Hz).
-    fn refresh(&self) -> Duration {
+    pub fn refresh(&self) -> Duration {
         let fps = self
             .view
             .window()

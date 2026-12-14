@@ -4,7 +4,7 @@
 //! `open palette|prefs|history|branches|dirs|sessions`, `key up|down|enter|esc|tab|paste`,
 //! `agents filter all|waiting|working`, `agents search <texto>`, `agents focus`, `agents folder`,
 //! `press <x> <y>`, `moveto <x> <y>`, `release <x> <y>`, `rclick <x> <y>`, `pref <id> <+1|-1>`, `cmd down|up`, `drop <ruta>`, `minimize`, `update`,
-//! `update available <versión> [brew]`, `update none`, `quit`.
+//! `update available <versión> [brew]`, `update none`, `answer save|discard|cancel|overwrite`, `quit`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -22,6 +22,15 @@ pub enum Step {
     /// Panel de agentes: `agents filter all|waiting|working`, `agents search <texto>` o
     /// `agents focus` (da el teclado al buscador), `agents folder` (botón de carpeta).
     Agents(String),
+    /// Panel de revisión de cambios: `diff open|close|full`, `diff focus` (como ⌘E: el
+    /// teclado de la terminal al panel o al revés), `diff fold <n>` (pliega o
+    /// despliega el archivo n), `diff gap <n>` (abre el tramo n, contando desde 0 entre
+    /// todos los tramos sin cambios), `diff select <n>` (elige la fila n, desde 0),
+    /// `diff extend <±n>` (como ⇧↓/⇧↑ n veces), `diff stage` (como pulsar `s`),
+    /// `diff comment [texto]` (como pulsar `c`; con texto, lo escribe y lo envía como Enter),
+    /// `diff edit <n>` (elige la fila n y la edita, como `e`; después `type` y `key` van al
+    /// texto) y `diff save` (como ⌘S).
+    Diff(String),
     /// Dibuja los botones de las filas como si el puntero estuviera encima.
     Hover,
     /// Detiene el proceso que escucha en ese puerto (mismo camino que el botón).
@@ -78,6 +87,10 @@ pub enum Step {
     Detach(usize, String),
     /// Elige la entrada de la barra de menús con ese título, como un clic.
     Menu(String),
+    /// Responde a la pregunta abierta en la ventana del frente (antes de perder o pisar
+    /// cambios del panel de cambios): `answer save|discard|cancel|overwrite`.
+    Answer(String),
+    /// Como ⌘Q: con cambios sin guardar, pregunta antes.
     Quit,
 }
 
@@ -104,6 +117,7 @@ impl Script {
                     "procs" => Step::Procs,
                     "ports" => Step::Ports,
                     "agents" => Step::Agents(arg.to_string()),
+                    "diff" => Step::Diff(arg.to_string()),
                     "hover" => Step::Hover,
                     "killport" => Step::KillPort(arg.parse().ok()?),
                     "open" => Step::Open(arg.to_string()),
@@ -129,6 +143,7 @@ impl Script {
                     }
                     "cmd" => Step::Cmd(arg != "up"),
                     "drop" => Step::Drop(arg.to_string()),
+                    "answer" => Step::Answer(arg.to_string()),
                     "minimize" => Step::Minimize,
                     "scroll" => Step::Scroll(arg.parse().ok()?),
                     "wheel" => {

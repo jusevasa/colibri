@@ -133,6 +133,28 @@ pub enum Overlay {
         /// disco: no se repite en cada cuadro).
         detail: Option<(crate::complete::DetailKey, Option<crate::complete::Detail>)>,
     },
+    /// Pregunta antes de perder o pisar cambios del panel de cambios: `then` es lo que se
+    /// estaba haciendo (se sigue tras «Guardar» o «Descartar») y `sel`, el botón elegido.
+    Ask {
+        q: crate::diff_view::Question,
+        then: Then,
+        sel: usize,
+    },
+}
+
+/// Lo que se estaba haciendo cuando salió una `Overlay::Ask`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Then {
+    /// ⌘S en la pestaña con este id: solo cuenta ese archivo.
+    Save(u64),
+    /// Cerrar el panel de cambios de esa pestaña.
+    ClosePanel(u64),
+    /// Cerrar esa pestaña.
+    CloseTab(u64),
+    /// Cerrar la ventana (la de la pregunta).
+    CloseWindow,
+    /// Salir (⌘Q) o, con `restart`, reiniciar con la versión nueva.
+    Quit { restart: bool },
 }
 
 /// Rótulo del tipo de una sugerencia de Tab, en el idioma de la interfaz.
@@ -413,6 +435,125 @@ impl App {
                 git,
                 detail,
             } => self.complete_ui(ctx, target, items, sel, line, x, git, detail),
+            Overlay::Ask { q, then, sel } => self.ask_ui(ctx, q, then, sel),
+        }
+    }
+
+    /// Pregunta antes de perder o pisar cambios: el texto, el archivo si es de uno y tres
+    /// botones. ←→ y Tab cambian de botón, Enter elige el marcado y Esc es «Cancelar» (lo
+    /// atiende `overlay_dispatch`). Un clic fuera no la cierra.
+    fn ask_ui(
+        &mut self,
+        ctx: &egui::Context,
+        q: crate::diff_view::Question,
+        then: Then,
+        mut sel: usize,
+    ) {
+        use crate::diff_view::{Answer, Question};
+        let answers = q.answers();
+        let n = answers.len();
+        if pressed(ctx, Key::ArrowRight) || pressed(ctx, Key::Tab) {
+            sel = (sel + 1) % n;
+        }
+        if pressed(ctx, Key::ArrowLeft)
+            || ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab))
+        {
+            sel = (sel + n - 1) % n;
+        }
+        let mut chosen = pressed(ctx, Key::Enter).then_some(answers[sel]);
+        let pal = self.pal.clone();
+        let o = &i18n::t().overlay;
+        let label = |a: Answer| match a {
+            Answer::Save => o.ask_save,
+            Answer::Discard => o.ask_discard,
+            Answer::Cancel => o.ask_cancel,
+            Answer::Overwrite => o.ask_overwrite,
+        };
+        let (text, file) = match &q {
+            Question::Unsaved(n) => ((o.ask_unsaved)(*n), None),
+            Question::Changed(path) => (o.ask_changed.to_string(), Some(path.clone())),
+        };
+        let body = FontId::proportional(14.0);
+        let small = FontId::monospace(11.0);
+        modal(ctx, &pal, "ask", 460.0, |ui| {
+            let width = ui.available_width();
+            let galley = ui
+                .painter()
+                .layout(text, body.clone(), pal.fg, width - 36.0);
+            let (head, _) =
+                ui.allocate_exact_size(Vec2::new(width, galley.size().y + 36.0), Sense::hover());
+            ui.painter()
+                .galley(head.left_top() + Vec2::new(18.0, 20.0), galley, pal.fg);
+            if let Some(file) = file {
+                let (row, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+                let g = elided(ctx, &file, &small, pal.muted, width - 36.0);
+                ui.painter()
+                    .galley(Pos2::new(row.left() + 18.0, row.top()), g, pal.muted);
+            }
+            // Botones a la derecha, en el orden de `answers`.
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::hover());
+            let font = FontId::proportional(13.0);
+            let widths: Vec<f32> = answers
+                .iter()
+                .map(|a| {
+                    let w = ctx.fonts_mut(|f| {
+                        f.layout_no_wrap(label(*a).to_string(), font.clone(), pal.fg)
+                            .size()
+                            .x
+                    });
+                    (w + 28.0).max(88.0)
+                })
+                .collect();
+            let mut x = bar.right() - 18.0 - widths.iter().sum::<f32>() - 8.0 * (n - 1) as f32;
+            for (k, a) in answers.iter().enumerate() {
+                let r =
+                    Rect::from_min_size(Pos2::new(x, bar.top() + 10.0), Vec2::new(widths[k], 30.0));
+                x += widths[k] + 8.0;
+                let resp = ui.interact(r, Id::unique(("ask-button", k)), Sense::click());
+                let on = k == sel;
+                let p = ui.painter();
+                if on {
+                    p.rect_filled(r, CornerRadius::same(6), pal.accent);
+                } else {
+                    p.rect_stroke(
+                        r,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, if resp.hovered() { pal.fg } else { pal.border }),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    label(*a),
+                    font.clone(),
+                    if on { pal.bg } else { pal.fg },
+                );
+                if resp.clicked() {
+                    chosen = Some(*a);
+                }
+            }
+            let (foot, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
+            let p = ui.painter();
+            p.line_segment(
+                [foot.left_top(), foot.right_top()],
+                Stroke::new(1.0, pal.border),
+            );
+            p.text(
+                Pos2::new(foot.left() + 18.0, foot.center().y),
+                Align2::LEFT_CENTER,
+                o.ask_keys,
+                small.clone(),
+                pal.muted,
+            );
+        });
+        let before = self.w.overlay.clone();
+        self.w.overlay = Overlay::Ask { q, then, sel };
+        if before != self.w.overlay {
+            ctx.request_repaint();
+        }
+        if let Some(a) = chosen {
+            self.answer(ctx, a);
         }
     }
 
@@ -695,6 +836,8 @@ impl App {
         let Some(s) = self.w.sessions.get_mut(self.w.active) else {
             return;
         };
+        // `Ask`: cancelar no cierra nada ni toca lo que siga sin guardar (si era cerrar la
+        // ventana, ya se canceló el cierre al preguntar).
         match overlay {
             Overlay::History { original, .. } if original.is_empty() => s.input(vec![0x15]),
             Overlay::History { original, .. } => s.insert_command(&original),
@@ -1326,6 +1469,8 @@ impl App {
             (o.search_agents, Cmd::SearchAgents),
             (o.ports_panel, Cmd::TogglePorts),
             (o.procs_panel, Cmd::ToggleProcs),
+            (o.diff_panel, Cmd::ToggleDiff),
+            (o.diff_focus, Cmd::FocusDiff),
             (o.toggle_panel, Cmd::TogglePanel),
             (o.font_bigger, Cmd::FontBigger),
             (o.font_smaller, Cmd::FontSmaller),

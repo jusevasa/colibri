@@ -21,6 +21,8 @@ pub struct T {
     pub search_agents: &'static str,
     pub ports_panel: &'static str,
     pub procs_panel: &'static str,
+    pub diff_panel: &'static str,
+    pub diff_focus: &'static str,
     pub toggle_panel: &'static str,
     pub font_bigger: &'static str,
     pub font_smaller: &'static str,
@@ -101,6 +103,16 @@ pub struct T {
     pub rename_title: &'static str,
     pub rename_placeholder: &'static str,
     pub rename_keys: &'static str,
+
+    // Preguntas antes de perder o pisar cambios del panel de cambios.
+    /// «Hay cambios sin guardar en N archivos.»
+    pub ask_unsaved: fn(usize) -> String,
+    pub ask_changed: &'static str,
+    pub ask_save: &'static str,
+    pub ask_discard: &'static str,
+    pub ask_cancel: &'static str,
+    pub ask_overwrite: &'static str,
+    pub ask_keys: &'static str,
 
     // Historial de comandos.
     /// Hace cuánto se usó, a partir de los segundos transcurridos.
@@ -193,6 +205,20 @@ fn lines_en(n: usize) -> String {
     }
 }
 
+fn ask_unsaved_es(n: usize) -> String {
+    match n {
+        1 => "Hay cambios sin guardar en 1 archivo.".into(),
+        n => format!("Hay cambios sin guardar en {n} archivos."),
+    }
+}
+
+fn ask_unsaved_en(n: usize) -> String {
+    match n {
+        1 => "There are unsaved changes in 1 file.".into(),
+        n => format!("There are unsaved changes in {n} files."),
+    }
+}
+
 fn ago_es(secs: u64) -> String {
     match secs {
         s if s < 60 => "ahora".to_string(),
@@ -246,6 +272,8 @@ pub const ES: T = T {
     search_agents: "Buscar agentes",
     ports_panel: "Panel de puertos",
     procs_panel: "Panel de procesos (CPU y memoria)",
+    diff_panel: "Panel de cambios",
+    diff_focus: "Alternar terminal y panel de cambios",
     toggle_panel: "Mostrar u ocultar paneles",
     font_bigger: "Agrandar texto",
     font_smaller: "Reducir texto",
@@ -317,6 +345,14 @@ pub const ES: T = T {
     rename_placeholder: "automático (carpeta o agente)",
     rename_keys: "↩ guardar  ·  vacío = automático  ·  esc cancelar",
 
+    ask_unsaved: ask_unsaved_es,
+    ask_changed: "El archivo cambió fuera. ¿Sobrescribir o descartar tus cambios?",
+    ask_save: "Guardar",
+    ask_discard: "Descartar",
+    ask_cancel: "Cancelar",
+    ask_overwrite: "Sobrescribir",
+    ask_keys: "←→ elegir   ↩ aceptar   esc cancelar",
+
     ago: ago_es,
     of: of_es,
     starting_with: starting_with_es,
@@ -386,6 +422,8 @@ pub const EN: T = T {
     search_agents: "Search Agents",
     ports_panel: "Ports Panel",
     procs_panel: "Processes Panel (CPU and Memory)",
+    diff_panel: "Changes Panel",
+    diff_focus: "Switch Between Terminal and Changes Panel",
     toggle_panel: "Show or Hide Panels",
     font_bigger: "Bigger Text",
     font_smaller: "Smaller Text",
@@ -456,6 +494,14 @@ pub const EN: T = T {
     rename_title: "Tab name",
     rename_placeholder: "automatic (folder or agent)",
     rename_keys: "↩ save  ·  empty = automatic  ·  esc cancel",
+
+    ask_unsaved: ask_unsaved_en,
+    ask_changed: "The file changed on disk. Overwrite it or discard your changes?",
+    ask_save: "Save",
+    ask_discard: "Discard",
+    ask_cancel: "Cancel",
+    ask_overwrite: "Overwrite",
+    ask_keys: "←→ choose   ↩ accept   esc cancel",
 
     ago: ago_en,
     of: of_en,

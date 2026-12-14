@@ -1164,7 +1164,12 @@ fn grid_point_in(pos: Pos2, origin: Pos2, cell: Vec2, s: &Session, offset: usize
 /// un cuadro que llega antes del refresco siguiente al anterior espera a ese refresco: el
 /// redibujo del shell justo después del eco de una tecla, o cada paso al desplazar, que así
 /// no pasaba de 20–30 cuadros/s en una pantalla de 60 Hz.
-fn wants_smooth(events: &[egui::Event], keyboard: bool, scrolling: bool, selecting: bool) -> bool {
+pub(crate) fn wants_smooth(
+    events: &[egui::Event],
+    keyboard: bool,
+    scrolling: bool,
+    selecting: bool,
+) -> bool {
     scrolling
         || selecting
         || keyboard
