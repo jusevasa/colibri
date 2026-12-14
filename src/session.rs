@@ -564,6 +564,10 @@ pub struct ChipArea {
 /// se pintó, codificada byte a byte como `%XX`.
 const PROMPT_URI: &str = "colibri-prompt:";
 
+/// Vacía el comando que se escribe, aunque tenga varias líneas: la integración de zsh lo
+/// enlaza a `_colibri_sel_clear` (como ⌘A y compañía, ver `SEL_ALL` en `view.rs`).
+const CLEAR_COMMAND: &[u8] = b"\x1b[77;k~";
+
 /// La marca de prompt de una celda, si la tiene.
 fn prompt_tag(cell: &Cell) -> Option<Hyperlink> {
     cell.hyperlink()
@@ -2045,9 +2049,23 @@ impl Session {
         out
     }
 
+    /// Borra lo que haya escrito en el prompt. En zsh, `^U` solo borra la línea del cursor:
+    /// de un comando de varias líneas (uno del historial) quedaban las de arriba, y el
+    /// siguiente se apilaba debajo. Con la integración (un prompt marcado encima del cursor,
+    /// como para ⌘A) se vacía entero; sin ella, `^U`, que en bash borra toda la entrada.
+    pub fn clear_command(&mut self) {
+        let bytes = if self.in_command() {
+            CLEAR_COMMAND
+        } else {
+            &[0x15]
+        };
+        self.input(bytes.to_vec());
+        self.line = Some(String::new());
+    }
+
     /// Deja `cmd` escrito en el prompt, en lugar de lo que hubiera, sin ejecutarlo.
     pub fn insert_command(&mut self, cmd: &str) {
-        self.input(vec![0x15]);
+        self.clear_command();
         // Una sola línea se teclea tal cual: pegada, zsh la deja resaltada, y el historial
         // la va cambiando con cada flecha. Con saltos de línea hay que pegarla.
         if cmd.chars().any(char::is_control) {
@@ -2490,6 +2508,79 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
+    /// Lo que queda escrito en el prompt de un zsh con la integración cargada después de
+    /// teclear `keys` sobre un comando de dos líneas, entre corchetes. zle necesita una
+    /// terminal: el zsh de fuera le da una con `zsh/zpty`. No lee nada del usuario (`-f`,
+    /// `HOME` temporal).
+    fn zle_buffer_after(name: &str, keys: &[u8]) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("colibri-zle-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("buffer");
+        // Dentro, un widget llena el comando y otro lo vuelca a `out`, cada uno con una
+        // secuencia propia (Ctrl+T, por ejemplo, se lo queda la tty: es SIGINFO).
+        let setup = dir.join("setup.zsh");
+        std::fs::write(
+            &setup,
+            r#"_t_fill() { BUFFER=$'echo uno \\\necho dos'; CURSOR=$#BUFFER }
+_t_dump() { print -rn -- "[$BUFFER]" >| $_t_out }
+zle -N _t_fill; zle -N _t_dump
+bindkey '^[[90;f~' _t_fill '^[[90;d~' _t_dump
+print LIS''TO
+"#,
+        )
+        .unwrap();
+        // Las teclas van cuando zle ya lee (al activar el pegado entre corchetes, 2004h):
+        // antes la tty sigue en modo canónico y se queda con ^U.
+        let outer = r#"zmodload zsh/zpty || exit 2
+zpty t 'zsh -f -i'
+zpty -w t "_t_out=${(q)T_OUT}; source ${(q)T_INTEG}; source ${(q)T_SETUP}"
+zpty -r -m t x '*LISTO*' && zpty -r -m t x '*2004h*' || exit 3
+zpty -n -w t $'\e[90;f~'"$T_KEYS"$'\e[90;d~'
+for i in {1..50}; do [[ -s $T_OUT ]] && break; sleep 0.1; done
+zpty -d t"#;
+        let mut child = std::process::Command::new("/bin/zsh")
+            .args(["-f", "-c", outer])
+            .current_dir(&dir)
+            .env("HOME", &dir)
+            .env("TERM", "xterm-256color")
+            .env("T_OUT", &out)
+            .env(
+                "T_INTEG",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shell/zshenv.zsh"),
+            )
+            .env("T_SETUP", &setup)
+            .env("T_KEYS", std::ffi::OsStr::from_bytes(keys))
+            .env_remove("ZDOTDIR")
+            .env_remove("COLIBRI_ZDOTDIR")
+            .env_remove("COLIBRI_CMDLOG")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("zsh");
+        // Si zle no llega a arrancar, `zpty -r` esperaría para siempre.
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(15) {
+                child.kill().ok();
+                child.wait().ok();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let got = std::fs::read_to_string(&out).unwrap_or_else(|_| "(sin respuesta)".into());
+        std::fs::remove_dir_all(&dir).ok();
+        got
+    }
+
+    /// Antes de escribir un comando del historial se vacía lo que hubiera. `^U` solo borra
+    /// la línea del cursor: de uno de varias líneas quedaban las de arriba, apiladas sobre
+    /// el siguiente. La secuencia propia vacía el comando entero.
+    #[test]
+    fn vaciar_el_comando_borra_todas_sus_lineas() {
+        assert_eq!(zle_buffer_after("vaciar", super::CLEAR_COMMAND), "[]");
+    }
+
     /// Lo tecleado se ordena con el resto del historial por su hora: tiene que ser la Unix,
     /// no la de `now_ms` (que cuenta desde que arrancó Colibrí).
     #[test]

@@ -839,7 +839,7 @@ impl App {
         // `Ask`: cancelar no cierra nada ni toca lo que siga sin guardar (si era cerrar la
         // ventana, ya se canceló el cierre al preguntar).
         match overlay {
-            Overlay::History { original, .. } if original.is_empty() => s.input(vec![0x15]),
+            Overlay::History { original, .. } if original.is_empty() => s.clear_command(),
             Overlay::History { original, .. } => s.insert_command(&original),
             _ => {}
         }

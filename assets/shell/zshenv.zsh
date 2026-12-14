@@ -227,13 +227,20 @@ if [[ -o interactive ]]; then
     _colibri_sel_copy
     _colibri_sel_erase
   }
+  # Vacía el comando entero (y suelta la selección, si la hay): Colibrí lo manda antes de
+  # escribir uno del historial. `^U` (kill-whole-line) solo borra la línea del cursor, y
+  # de un comando de varias líneas quedaban las de arriba.
+  _colibri_sel_clear() {
+    BUFFER=
+    _colibri_sel_off
+  }
 
   # Se instala en el primer prompt, después de tu .zshrc, para que este no pise las teclas.
   _colibri_sel_setup() {
     emulate -L zsh
     local w map
     for w in left right up down top bottom word_left word_right home end all delete replace \
-      leave copy cut; do
+      leave copy cut clear; do
       zle -N _colibri_sel_$w
     done
     bindkey -N colibri-sel
@@ -248,7 +255,8 @@ if [[ -o interactive ]]; then
         '^[[1;4A' _colibri_sel_top '^[[1;4B' _colibri_sel_bottom \
         '^[[1;4D' _colibri_sel_word_left '^[[1;4C' _colibri_sel_word_right \
         '^[[1;2H' _colibri_sel_home '^[[1;2F' _colibri_sel_end \
-        '^[[77;a~' _colibri_sel_all '^[[77;c~' _colibri_sel_copy '^[[77;x~' _colibri_sel_cut
+        '^[[77;a~' _colibri_sel_all '^[[77;c~' _colibri_sel_copy '^[[77;x~' _colibri_sel_cut \
+        '^[[77;k~' _colibri_sel_clear
     done
     # La selección, del color de selección del tema de Colibrí.
     if [[ -n ${COLIBRI_SELECTION-} ]]; then
