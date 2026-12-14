@@ -122,6 +122,10 @@ pub struct T {
     /// «empiezan por «git»»: lo escrito antes de abrir la lista.
     pub starting_with: fn(&str) -> String,
     pub history_keys: &'static str,
+    /// «Otras carpetas»: la raya entre lo usado en la carpeta del prompt y el resto.
+    pub other_dirs: &'static str,
+    /// «3 en esta carpeta»: cuántos de la lista se usaron en la carpeta del prompt.
+    pub here_count: fn(usize) -> String,
 
     // Sugerencias con Tab.
     pub kind_command: &'static str,
@@ -245,6 +249,14 @@ fn of_en(i: usize, n: usize) -> String {
     format!("{i} of {n}")
 }
 
+fn here_count_es(n: usize) -> String {
+    format!("{n} en esta carpeta")
+}
+
+fn here_count_en(n: usize) -> String {
+    format!("{n} in this folder")
+}
+
 fn starting_with_es(text: &str) -> String {
     format!("empiezan por «{text}»")
 }
@@ -357,6 +369,8 @@ pub const ES: T = T {
     of: of_es,
     starting_with: starting_with_es,
     history_keys: "↑↓ elegir  ·  ↩ ejecutar  ·  ⇥ editar  ·  esc cancelar",
+    other_dirs: "Otras carpetas",
+    here_count: here_count_es,
 
     kind_command: "Comando",
     kind_folder: "Carpeta",
@@ -507,6 +521,8 @@ pub const EN: T = T {
     of: of_en,
     starting_with: starting_with_en,
     history_keys: "↑↓ choose  ·  ↩ run  ·  ⇥ edit  ·  esc cancel",
+    other_dirs: "Other folders",
+    here_count: here_count_en,
 
     kind_command: "Command",
     kind_folder: "Folder",
@@ -580,5 +596,11 @@ mod tests {
         assert_eq!((EN.lines)(5000), "5000 lines");
         assert_eq!((ES.percent)(85.0), "85 %");
         assert_eq!((EN.percent)(85.0), "85%");
+    }
+
+    #[test]
+    fn here_count_es_en() {
+        assert_eq!((ES.here_count)(1), "1 en esta carpeta");
+        assert_eq!((EN.here_count)(3), "3 in this folder");
     }
 }

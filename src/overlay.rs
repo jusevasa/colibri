@@ -881,9 +881,13 @@ impl App {
         });
         let mut pick = None;
 
-        const VISIBLE: usize = 9;
         const ROW: f32 = 26.0;
         const FOOT: f32 = 28.0;
+        /// La raya entre lo usado en esta carpeta y el resto.
+        const SEP: f32 = 22.0;
+        // Lo usado en la carpeta del prompt va primero (`history::load`).
+        let here = self.w.history.iter().take_while(|e| e.here).count();
+        let (first, last, sep) = history_window(sel, n, here);
         let pal = self.pal.clone();
         let o = &i18n::t().overlay;
         let mono = FontId::monospace(12.5);
@@ -896,7 +900,7 @@ impl App {
             screen
         };
         let width = (area.width() - 16.0).max(200.0);
-        let height = n.min(VISIBLE) as f32 * ROW + FOOT + 8.0;
+        let height = (last - first) as f32 * ROW + if sep { SEP } else { 0.0 } + FOOT + 8.0;
         let cursor = self
             .w
             .sessions
@@ -916,8 +920,6 @@ impl App {
             cursor.bottom() + 6.0
         };
         let x = area.left() + 8.0;
-        let first = sel.saturating_sub(VISIBLE - 1);
-        let last = (first + VISIBLE).min(n);
 
         let out = egui::Area::new(Id::unique("history"))
             .order(Order::Foreground)
@@ -932,6 +934,35 @@ impl App {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
                         ui.add_space(4.0);
                         for i in (first..last).rev() {
+                            // Encima de la primera fila de esta carpeta, la raya: lo de más
+                            // arriba se usó en otras.
+                            if sep && i + 1 == here {
+                                let (r, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), SEP),
+                                    Sense::hover(),
+                                );
+                                let p = ui.painter();
+                                let mid = r.center().y;
+                                p.line_segment(
+                                    [
+                                        Pos2::new(r.left() + 8.0, mid),
+                                        Pos2::new(r.right() - 8.0, mid),
+                                    ],
+                                    Stroke::new(1.0, pal.border),
+                                );
+                                let g = p.layout_no_wrap(
+                                    o.other_dirs.to_string(),
+                                    small.clone(),
+                                    pal.muted,
+                                );
+                                let at = Pos2::new(r.left() + 14.0, mid - g.size().y / 2.0);
+                                p.rect_filled(
+                                    Rect::from_min_size(at, g.size()).expand2(Vec2::new(6.0, 0.0)),
+                                    CornerRadius::ZERO,
+                                    pal.panel,
+                                );
+                                p.galley(at, g, pal.muted);
+                            }
                             let (r, resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), ROW),
                                 Sense::click(),
@@ -958,19 +989,45 @@ impl App {
                             let when_w = if when.is_empty() { 0.0 } else { 86.0 };
                             let label = entry.cmd.replace('\n', " ↵ ");
                             let color = if i == sel { pal.fg } else { pal.muted };
-                            let g =
-                                elided(ui.ctx(), &label, &mono, color, r.width() - 28.0 - when_w);
+                            // Lo de otras carpetas dice dónde se usó, si se sabe.
+                            let dim = pal.muted.gamma_multiply(0.8);
+                            let place = entry.dir.as_deref().filter(|_| !entry.here).map(|d| {
+                                let name = if dirs::home_dir().as_deref() == Some(d) {
+                                    "~".to_string()
+                                } else {
+                                    crate::proc::base_name(d)
+                                };
+                                elided(ui.ctx(), &name, &small, dim, 140.0)
+                            });
+                            let place_w = place.as_ref().map_or(0.0, |g| g.size().x + 16.0);
+                            let g = elided(
+                                ui.ctx(),
+                                &label,
+                                &mono,
+                                color,
+                                r.width() - 28.0 - when_w - place_w,
+                            );
                             p.galley(
                                 Pos2::new(r.left() + 14.0, r.center().y - g.size().y / 2.0),
                                 g,
                                 color,
                             );
+                            if let Some(pg) = place {
+                                p.galley(
+                                    Pos2::new(
+                                        r.right() - 14.0 - when_w - pg.size().x,
+                                        r.center().y - pg.size().y / 2.0,
+                                    ),
+                                    pg,
+                                    dim,
+                                );
+                            }
                             p.text(
                                 Pos2::new(r.right() - 14.0, r.center().y),
                                 Align2::RIGHT_CENTER,
                                 when,
                                 small.clone(),
-                                pal.muted.gamma_multiply(0.8),
+                                dim,
                             );
                         }
                         ui.add_space(4.0);
@@ -983,15 +1040,13 @@ impl App {
                             [foot.left_top(), foot.right_top()],
                             Stroke::new(1.0, pal.border),
                         );
-                        let left = if original.is_empty() {
-                            (o.of)(sel + 1, n)
-                        } else {
-                            format!(
-                                "{}  ·  {}",
-                                (o.of)(sel + 1, n),
-                                (o.starting_with)(&original)
-                            )
-                        };
+                        let mut left = (o.of)(sel + 1, n);
+                        if here > 0 {
+                            left = format!("{left}  ·  {}", (o.here_count)(here));
+                        }
+                        if !original.is_empty() {
+                            left = format!("{left}  ·  {}", (o.starting_with)(&original));
+                        }
                         let g = elided(ui.ctx(), &left, &small, pal.muted, foot.width() - 330.0);
                         p.galley(
                             Pos2::new(foot.left() + 14.0, foot.center().y - g.size().y / 2.0),
@@ -2328,6 +2383,18 @@ impl App {
     }
 }
 
+/// Filas que se ven a la vez en la lista del historial.
+const HISTORY_VISIBLE: usize = 9;
+
+/// Qué filas de la lista del historial se ven (`first..last`, con la elegida, `sel`, dentro)
+/// y si se ve la raya entre lo usado en esta carpeta (las `here` primeras) y el resto: va
+/// entre la fila `here - 1` y la `here`, así que hacen falta las dos a la vista.
+fn history_window(sel: usize, n: usize, here: usize) -> (usize, usize, bool) {
+    let first = sel.saturating_sub(HISTORY_VISIBLE - 1);
+    let last = (first + HISTORY_VISIBLE).min(n);
+    (first, last, here > first && here < last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2370,5 +2437,18 @@ mod tests {
         // Para una pestaña nueva, solo carpetas.
         assert_eq!(names(dir_picks(&dir, false)).len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_window_separator() {
+        assert_eq!(history_window(0, 20, 3), (0, 9, true));
+        // Nada en esta carpeta.
+        assert_eq!(history_window(0, 20, 0), (0, 9, false));
+        // La raya quedó abajo, fuera de vista.
+        assert_eq!(history_window(12, 20, 3), (4, 13, false));
+        // Todo es de esta carpeta.
+        assert_eq!(history_window(0, 3, 3), (0, 3, false));
+        // Solo se ven filas de aquí.
+        assert_eq!(history_window(8, 20, 9), (0, 9, false));
     }
 }
