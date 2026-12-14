@@ -939,7 +939,9 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Lee el historial del shell y le suma lo tecleado aquí (primero la pestaña activa).
+    /// Lee el historial del shell, el registro de la integración de zsh y lo tecleado en las
+    /// pestañas que no la tienen (la activa, la última), con lo usado en la carpeta del prompt
+    /// de la pestaña activa primero.
     fn load_history(&mut self) {
         let shell = if self.cfg.shell.is_empty() {
             std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
@@ -947,19 +949,26 @@ impl App {
             self.cfg.shell.clone()
         };
         let mut typed: Vec<history::Use> = Vec::new();
+        // Lo tecleado solo cuenta en las pestañas sin la integración de zsh: las que la
+        // tienen ya apuntan cada comando en el registro.
         for (i, s) in self.w.sessions.iter().enumerate() {
-            if i != self.w.active {
+            if i != self.w.active && !s.logs_history {
                 typed.extend(s.typed.iter().cloned());
             }
         }
-        if let Some(s) = self.w.sessions.get(self.w.active) {
+        if let Some(s) = self
+            .w
+            .sessions
+            .get(self.w.active)
+            .filter(|s| !s.logs_history)
+        {
             typed.extend(s.typed.iter().cloned());
         }
         let here = self
             .w
             .sessions
             .get(self.w.active)
-            .map(|s| s.cwd.clone())
+            .map(|s| s.prompt_dir())
             .or_else(dirs::home_dir)
             .unwrap_or_default();
         self.w.history = history::load(&shell, history::log_path().as_deref(), &typed, &here);

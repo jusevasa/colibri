@@ -63,7 +63,6 @@ pub fn log_path() -> Option<PathBuf> {
 /// Crea el registro (y su carpeta) si no existe, solo legible por el usuario, como el
 /// historial de zsh. Tiene que existir antes de que zsh escriba: con `noclobber`, `>>` no
 /// crea archivos.
-#[allow(dead_code)] // Hasta que `Session::new` la use (siguiente commit).
 pub fn ensure_log(path: &Path) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);

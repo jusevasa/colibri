@@ -5,10 +5,12 @@
 # cargar tu .zshenv de verdad: el resto del arranque (.zprofile, .zshrc, .zlogin) es el
 # tuyo, sin tocar.
 #
-# Lo único que añade es un gancho `precmd` que envuelve el prompt en un hiperenlace
-# (OSC 8) «colibri-prompt:<carpeta>». No se ve, pero las celdas del prompt quedan
-# marcadas en la terminal: Colibrí sabe así qué celdas son prompt y en qué carpeta se
-# pintó, sin adivinarlo por el texto. En otra terminal esto no se carga.
+# Añade un gancho `precmd` que envuelve el prompt en un hiperenlace (OSC 8)
+# «colibri-prompt:<carpeta>». No se ve, pero las celdas del prompt quedan marcadas en la
+# terminal: Colibrí sabe así qué celdas son prompt y en qué carpeta se pintó, sin
+# adivinarlo por el texto. Y un gancho `preexec` que apunta cada comando con su hora y su
+# carpeta en el registro que indica Colibrí, para la lista de ↑. En otra terminal esto no
+# se carga.
 
 if [[ -n ${COLIBRI_ZDOTDIR+x} ]]; then
   export ZDOTDIR=$COLIBRI_ZDOTDIR
@@ -16,6 +18,11 @@ if [[ -n ${COLIBRI_ZDOTDIR+x} ]]; then
 else
   unset ZDOTDIR
 fi
+# Dónde apuntar los comandos (vacío: en ninguna parte). Se guarda en una variable del shell
+# y se quita del entorno: así no la heredan los programas de la pestaña, ni otro Colibrí
+# que se lance desde ella.
+typeset -g _colibri_log=${COLIBRI_CMDLOG-}
+unset COLIBRI_CMDLOG
 if [[ -r ${ZDOTDIR:-$HOME}/.zshenv ]]; then
   builtin source -- ${ZDOTDIR:-$HOME}/.zshenv
 fi
@@ -63,6 +70,14 @@ if [[ -o interactive ]]; then
   # Anota cuándo empieza cada comando, para saber cuánto duró.
   _colibri_preexec() {
     typeset -gF _colibri_t0=$EPOCHREALTIME
+    # Apunta el comando para la lista de ↑ (ver `history.rs`): hora, carpeta y el comando
+    # tal cual, separados por 0x1f y acabados en NUL, de una sola escritura al final del
+    # archivo (varias pestañas a la vez no se pisan). Solo builtins: nada de procesos que
+    # retrasen el comando. `$1` vacío es que el historial de zsh está apagado, y lo que
+    # empieza por espacio no se guarda, como con `hist_ignore_space`. Todo entre comillas:
+    # aquí no rige `emulate -L zsh`, y con `sh_word_split` una ruta con espacios se partiría.
+    [[ -n $_colibri_log && -n $1 && $1 != ' '* ]] &&
+      print -rN -- "$EPOCHSECONDS"$'\x1f'"$PWD"$'\x1f'"$1" >> "$_colibri_log" 2>/dev/null
   }
 
   # La marca hay que ponerla después del último gancho: los temas escriben PROMPT en el

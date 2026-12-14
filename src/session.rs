@@ -1115,6 +1115,9 @@ pub struct Session {
     /// Comandos tecleados en esta pestaña, del más antiguo al más reciente, con la hora en
     /// que se ejecutaron (para ordenarlos con el resto del historial).
     pub typed: Vec<crate::history::Use>,
+    /// La integración de zsh apunta los comandos de esta pestaña en el registro de
+    /// `history::log_path`: para ↑ no hace falta lo tecleado (`typed`).
+    pub logs_history: bool,
     /// Sube cada vez que el programa escribe algo: sirve para saber si hubo novedades.
     pub activity: u64,
     /// `activity` la última vez que el shell estaba en primer plano (`git_activity`).
@@ -1152,6 +1155,7 @@ impl Session {
             std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
         };
         let mut env = HashMap::new();
+        let mut logs_history = false;
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "Colibri".to_string());
@@ -1185,6 +1189,19 @@ impl Session {
                 env.insert("COLIBRI_ZDOTDIR".to_string(), orig);
             }
             env.insert("ZDOTDIR".to_string(), dir.to_string_lossy().into_owned());
+            // Dónde apunta zsh cada comando para la lista de ↑. Va siempre, aunque sea vacía:
+            // así apaga el registro aunque la variable venga heredada.
+            let log = crate::history::log_path();
+            if let Some(p) = &log {
+                crate::history::ensure_log(p);
+            }
+            env.insert(
+                "COLIBRI_CMDLOG".to_string(),
+                log.as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            logs_history = log.is_some();
         }
         let cwd = cwd.filter(|p| p.is_dir()).or_else(dirs::home_dir);
         let options = tty::Options {
@@ -1273,6 +1290,7 @@ impl Session {
             last_output: old,
             line: Some(String::new()),
             typed: Vec::new(),
+            logs_history,
             activity: 0,
             git_frozen: 0,
             mouse_cell: None,
@@ -1314,7 +1332,7 @@ impl Session {
                     // Como en zsh: lo que empieza por espacio no se guarda.
                     if let Some(line) = self.line.take().filter(|l| !l.starts_with(' ')) {
                         let line = line.trim();
-                        if !line.is_empty() {
+                        if !line.is_empty() && !self.logs_history {
                             self.typed.push(crate::history::Use {
                                 cmd: line.to_string(),
                                 at: Some(now_ms() / 1000),
@@ -1379,6 +1397,18 @@ impl Session {
     /// Lo tecleado en el prompt hasta ahora, si se le sigue la pista.
     pub fn prompt_line(&self) -> Option<&str> {
         self.line.as_deref()
+    }
+
+    /// Carpeta del prompt en el que está el cursor: la de su marca, que es el mismo `$PWD`
+    /// (ruta lógica) que apunta zsh en el registro de comandos. Sin marca (otro shell, la
+    /// integración apagada), la del sondeo.
+    pub fn prompt_dir(&self) -> PathBuf {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let line = grid.cursor.point.line;
+        prompt_tag(&grid[line][Column(0)])
+            .map(|link| tag_dir(&link))
+            .unwrap_or_else(|| self.cwd.clone())
     }
 
     /// Si se perdió la pista de lo tecleado (un Tab que completó zsh, flechas, el
