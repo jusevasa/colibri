@@ -1112,8 +1112,9 @@ pub struct Session {
     /// Lo tecleado en el prompt desde el último Enter. None = se perdió la pista
     /// (hubo teclas de edición: flechas, tabulador…).
     line: Option<String>,
-    /// Comandos tecleados en esta pestaña, del más antiguo al más reciente.
-    pub typed: Vec<String>,
+    /// Comandos tecleados en esta pestaña, del más antiguo al más reciente, con la hora en
+    /// que se ejecutaron (para ordenarlos con el resto del historial).
+    pub typed: Vec<crate::history::Use>,
     /// Sube cada vez que el programa escribe algo: sirve para saber si hubo novedades.
     pub activity: u64,
     /// `activity` la última vez que el shell estaba en primer plano (`git_activity`).
@@ -1314,7 +1315,11 @@ impl Session {
                     if let Some(line) = self.line.take().filter(|l| !l.starts_with(' ')) {
                         let line = line.trim();
                         if !line.is_empty() {
-                            self.typed.push(line.to_string());
+                            self.typed.push(crate::history::Use {
+                                cmd: line.to_string(),
+                                at: Some(now_ms() / 1000),
+                                dir: None,
+                            });
                             if self.typed.len() > 500 {
                                 self.typed.remove(0);
                             }

@@ -507,6 +507,10 @@ impl App {
         let script = debug::Script::from_env();
         // Con el guion no hay hilo de actualizaciones: nunca se conecta (el aviso se simula).
         let updates = updates::Updates::start(env!("CARGO_PKG_VERSION"), script.is_none());
+        // El registro de comandos de la integración de zsh no crece sin fin.
+        if let Some(p) = history::log_path() {
+            history::trim_log(&p);
+        }
         let mut app = Self {
             pal: Palette::new(&cfg.theme),
             keys: Keys::new(&cfg.keys),
@@ -942,7 +946,7 @@ impl App {
         } else {
             self.cfg.shell.clone()
         };
-        let mut typed: Vec<String> = Vec::new();
+        let mut typed: Vec<history::Use> = Vec::new();
         for (i, s) in self.w.sessions.iter().enumerate() {
             if i != self.w.active {
                 typed.extend(s.typed.iter().cloned());
@@ -951,7 +955,14 @@ impl App {
         if let Some(s) = self.w.sessions.get(self.w.active) {
             typed.extend(s.typed.iter().cloned());
         }
-        self.w.history = history::load(&shell, &typed);
+        let here = self
+            .w
+            .sessions
+            .get(self.w.active)
+            .map(|s| s.cwd.clone())
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
+        self.w.history = history::load(&shell, history::log_path().as_deref(), &typed, &here);
     }
 
     /// Abre el historial sobre el prompt, filtrado por lo que ya hay escrito (como prefijo),
