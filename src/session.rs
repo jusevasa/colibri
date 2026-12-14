@@ -1097,6 +1097,9 @@ pub struct Session {
     paths_memo: Option<(PathsKey, Instant, Vec<TokSpan>)>,
     /// Pulsación sobre un enlace web aún sin mandar al programa (ver `view::Withheld`).
     pub link_press: Option<crate::view::Withheld>,
+    /// El último clic derecho (con informes de ratón) se pulsó sobre un enlace web: no se le
+    /// mandó al programa y al soltarlo abre el menú de la terminal (`view::term_menu`).
+    pub right_on_link: bool,
     /// El enlace web bajo el puntero (sin ⌘) y desde cuándo está ahí, para su recuadro.
     pub link_hover: Option<(crate::view::Span, Instant)>,
     /// El último enlace abierto y cuándo: el segundo clic de un doble clic no lo reabre.
@@ -1291,6 +1294,7 @@ impl Session {
             paths_seen: HashMap::new(),
             paths_memo: None,
             link_press: None,
+            right_on_link: false,
             link_hover: None,
             last_link_open: None,
             grid: Default::default(),
