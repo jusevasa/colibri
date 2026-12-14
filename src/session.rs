@@ -815,6 +815,19 @@ struct Pace {
     ctx: Mutex<egui::Context>,
 }
 
+/// Un comando tecleado en el prompt, con la hora (Unix) en que se ejecutó.
+fn typed_use(cmd: &str) -> crate::history::Use {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .ok();
+    crate::history::Use {
+        cmd: cmd.to_string(),
+        at,
+        dir: None,
+    }
+}
+
 fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -1333,11 +1346,7 @@ impl Session {
                     if let Some(line) = self.line.take().filter(|l| !l.starts_with(' ')) {
                         let line = line.trim();
                         if !line.is_empty() && !self.logs_history {
-                            self.typed.push(crate::history::Use {
-                                cmd: line.to_string(),
-                                at: Some(now_ms() / 1000),
-                                dir: None,
-                            });
+                            self.typed.push(typed_use(line));
                             if self.typed.len() > 500 {
                                 self.typed.remove(0);
                             }
@@ -1400,15 +1409,13 @@ impl Session {
     }
 
     /// Carpeta del prompt en el que está el cursor: la de su marca, que es el mismo `$PWD`
-    /// (ruta lógica) que apunta zsh en el registro de comandos. Sin marca (otro shell, la
-    /// integración apagada), la del sondeo.
-    pub fn prompt_dir(&self) -> PathBuf {
+    /// (ruta lógica) que apunta zsh en el registro de comandos. `None` sin marca (otro shell,
+    /// la integración apagada).
+    pub fn prompt_dir(&self) -> Option<PathBuf> {
         let term = self.term.lock();
         let grid = term.grid();
         let line = grid.cursor.point.line;
-        prompt_tag(&grid[line][Column(0)])
-            .map(|link| tag_dir(&link))
-            .unwrap_or_else(|| self.cwd.clone())
+        prompt_tag(&grid[line][Column(0)]).map(|link| tag_dir(&link))
     }
 
     /// Si se perdió la pista de lo tecleado (un Tab que completó zsh, flechas, el
@@ -2479,6 +2486,19 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
+    /// Lo tecleado se ordena con el resto del historial por su hora: tiene que ser la Unix,
+    /// no la de `now_ms` (que cuenta desde que arrancó Colibrí).
+    #[test]
+    fn lo_tecleado_lleva_la_hora_unix() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let u = super::typed_use("ls");
+        assert_eq!(u.cmd, "ls");
+        assert!(u.at.is_some_and(|at| at.abs_diff(now) <= 5), "{:?}", u.at);
+    }
+
     /// El eco de una tecla debe costar una sola pasada de egui: con `request_repaint()` egui
     /// pinta dos seguidas y la segunda ya no tiene nada nuevo que enseñar.
     #[test]

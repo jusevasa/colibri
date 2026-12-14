@@ -31,6 +31,8 @@ Colibrí no tiene telemetría. Solo abre dos conexiones:
 
 Ningún programa puede leer tu portapapeles a través de Colibrí.
 
+Para la lista de ↑, la integración con zsh apunta cada comando con su hora y su carpeta en `~/.config/colibri/history`: solo tú puedes leerlo, no sale de tu Mac y puedes borrarlo cuando quieras. No guarda lo que empieza por espacio ni lo que excluye tu `HISTORY_IGNORE`.
+
 ## Instalación
 
 Requiere macOS 12 o posterior.

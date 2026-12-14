@@ -964,14 +964,20 @@ impl App {
         {
             typed.extend(s.typed.iter().cloned());
         }
-        let here = self
-            .w
-            .sessions
-            .get(self.w.active)
-            .map(|s| s.prompt_dir())
-            .or_else(dirs::home_dir)
-            .unwrap_or_default();
-        self.w.history = history::load(&shell, history::log_path().as_deref(), &typed, &here);
+        // La carpeta del prompt (sin marca, la del sondeo, que hay que comparar resuelta).
+        let (here, resolve) = match self.w.sessions.get(self.w.active) {
+            Some(s) => s
+                .prompt_dir()
+                .map_or_else(|| (s.cwd.clone(), true), |d| (d, false)),
+            None => (dirs::home_dir().unwrap_or_default(), true),
+        };
+        self.w.history = history::load(
+            &shell,
+            history::log_path().as_deref(),
+            &typed,
+            &here,
+            resolve,
+        );
     }
 
     /// Abre el historial sobre el prompt, filtrado por lo que ya hay escrito (como prefijo),

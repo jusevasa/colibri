@@ -104,8 +104,15 @@ pub fn trim_log(path: &Path) {
 
 /// Las filas de la lista: primero lo usado en `here` (lo más reciente primero) y luego el
 /// resto, por hora real. `log` es el registro de la integración; `typed`, lo tecleado en las
-/// pestañas que no la tienen.
-pub fn load(shell: &str, log: Option<&Path>, typed: &[Use], here: &Path) -> Vec<Entry> {
+/// pestañas que no la tienen. `resolve`: `here` no sale de la marca del prompt (es la ruta
+/// física del sondeo), así que se compara también con las rutas resueltas.
+pub fn load(
+    shell: &str,
+    log: Option<&Path>,
+    typed: &[Use],
+    here: &Path,
+    resolve: bool,
+) -> Vec<Entry> {
     let mut uses: Vec<Use> = Vec::new();
     if let Some((path, kind)) = source(shell)
         && let Some(bytes) = tail(&path, TAIL_BYTES, b'\n')
@@ -116,7 +123,7 @@ pub fn load(shell: &str, log: Option<&Path>, typed: &[Use], here: &Path) -> Vec<
         uses.extend(parse_log(&bytes));
     }
     uses.extend(typed.iter().cloned());
-    rank(uses, here)
+    rank(uses, here, resolve)
 }
 
 /// Orden de un uso: lo que trae hora va antes que lo que no; después, la hora; a igualdad,
@@ -124,17 +131,24 @@ pub fn load(shell: &str, log: Option<&Path>, typed: &[Use], here: &Path) -> Vec<
 type Key = (bool, u64, usize);
 
 /// Agrupa los usos por comando (cada uno sale una vez) y los ordena: primero los que se
-/// usaron en `here`, por su último uso aquí; luego el resto, por su último uso.
-fn rank(uses: Vec<Use>, here: &Path) -> Vec<Entry> {
+/// usaron en `here`, por su último uso aquí; luego el resto, por su último uso. Con
+/// `resolve`, una carpeta también cuenta como `here` si resuelta es la misma.
+fn rank(uses: Vec<Use>, here: &Path, resolve: bool) -> Vec<Entry> {
     struct Best {
         cmd: String,
         any: (Key, Option<u64>),
         dir: Option<(Key, PathBuf)>,
         here: Option<(Key, Option<u64>, PathBuf)>,
     }
-    // La carpeta del prompt es la ruta lógica (`$PWD`) y la del sondeo, la física: se
-    // comparan también resueltas, una vez por carpeta distinta.
-    let canon_here = std::fs::canonicalize(here).ok();
+    // El registro apunta la ruta lógica (`$PWD`), igual que la marca del prompt; sin marca,
+    // `here` es la física del sondeo y se compara resuelta, una vez por carpeta distinta.
+    // Con marca no se resuelve nada: cuesta una llamada al sistema por carpeta y una de red
+    // colgada bloquearía la interfaz.
+    let canon_here = if resolve {
+        std::fs::canonicalize(here).ok()
+    } else {
+        None
+    };
     let mut same: HashMap<PathBuf, bool> = HashMap::new();
     let mut is_here = |dir: &Path| -> bool {
         if dir == here {
@@ -474,7 +488,7 @@ mod tests {
             u("cd pkg", Some(150), Some("/a")),
         ];
         assert_eq!(
-            order(&rank(uses, Path::new("/a"))),
+            order(&rank(uses, Path::new("/a"), true)),
             vec![
                 ("cd pkg", true),
                 ("npx run", true),
@@ -490,9 +504,9 @@ mod tests {
             u("git pull", Some(100), Some("/a")),
             u("git pull", Some(500), Some("/b")),
         ];
-        let here = rank(uses.clone(), Path::new("/a"));
+        let here = rank(uses.clone(), Path::new("/a"), true);
         assert_eq!((here.len(), here[0].here, here[0].at), (1, true, Some(100)));
-        let other = rank(uses, Path::new("/c"));
+        let other = rank(uses, Path::new("/c"), true);
         assert_eq!(
             (
                 other.len(),
@@ -511,7 +525,10 @@ mod tests {
             u("npx concurrently", Some(200), None),
             u("cd ..", Some(100), None),
         ];
-        assert_eq!(order(&rank(uses, Path::new("/a")))[0].0, "npx concurrently");
+        assert_eq!(
+            order(&rank(uses, Path::new("/a"), true))[0].0,
+            "npx concurrently"
+        );
     }
 
     #[test]
@@ -521,7 +538,7 @@ mod tests {
             u("old2", None, None),
             u("new", Some(100), Some("/x")),
         ];
-        let ranked = rank(uses, Path::new("/y"));
+        let ranked = rank(uses, Path::new("/y"), true);
         let got: Vec<_> = order(&ranked).into_iter().map(|(c, _)| c).collect();
         assert_eq!(got, vec!["new", "old2", "old1"]);
     }
@@ -533,7 +550,7 @@ mod tests {
             u("echo dos", Some(100), Some("/a")),
         ];
         assert_eq!(
-            order(&rank(uses, Path::new("/a"))),
+            order(&rank(uses, Path::new("/a"), true)),
             vec![("echo dos", true), ("echo uno", true)]
         );
     }
@@ -545,7 +562,7 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         let canon = std::fs::canonicalize(&real).unwrap();
         assert_ne!(real, canon, "la prueba necesita una ruta con enlace");
-        let got = rank(vec![u("ls", Some(1), real.to_str())], &canon);
+        let got = rank(vec![u("ls", Some(1), real.to_str())], &canon, true);
         std::fs::remove_dir_all(&real).ok();
         assert!(got[0].here);
     }
@@ -581,6 +598,94 @@ mod tests {
         let after = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).ok();
         assert_eq!(after, bytes);
+    }
+
+    #[test]
+    fn marked_here_compares_exactly() {
+        // Con la marca del prompt, `here` es el mismo `$PWD` que apunta zsh: se compara tal
+        // cual, sin resolver rutas (eso cuesta llamadas al sistema por carpeta, y una carpeta
+        // de red colgada bloquearía la interfaz).
+        let real = temp_file("exacta");
+        std::fs::create_dir_all(&real).unwrap();
+        let canon = std::fs::canonicalize(&real).unwrap();
+        let got = rank(vec![u("ls", Some(1), real.to_str())], &canon, false);
+        std::fs::remove_dir_all(&real).ok();
+        assert!(!got[0].here);
+    }
+
+    /// Ejecuta `body` en un zsh interactivo con la integración cargada, con `HOME` en `dir`
+    /// (no se lee ningún archivo del usuario) y el registro en `log`. Devuelve lo que salió
+    /// por stderr.
+    fn zsh_hook(dir: &Path, log: &Path, body: &str) -> String {
+        let integration = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shell/zshenv.zsh");
+        let out = std::process::Command::new("/bin/zsh")
+            .args(["-f", "-i", "-c"])
+            .arg(format!("source {integration}\n{body}"))
+            .current_dir(dir)
+            .env("HOME", dir)
+            .env("COLIBRI_CMDLOG", log)
+            .env_remove("ZDOTDIR")
+            .env_remove("COLIBRI_ZDOTDIR")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("zsh");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    #[test]
+    fn zsh_hook_records_only_what_zsh_would_keep() {
+        let dir = temp_file("gancho");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("history");
+        let err = zsh_hook(
+            &dir,
+            &log,
+            "HISTORY_IGNORE='*TOKEN*'
+_colibri_preexec 'echo uno'
+_colibri_preexec ' echo secreto'
+_colibri_preexec ''
+_colibri_preexec 'export TOKEN=abc'
+_colibri_preexec $'echo pegado\\necho dos'",
+        );
+        let uses = parse_log(&std::fs::read(&log).unwrap_or_default());
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(err, "");
+        let cmds: Vec<&str> = uses.iter().map(|u| u.cmd.as_str()).collect();
+        assert_eq!(cmds, vec!["echo uno", "echo pegado\necho dos"]);
+    }
+
+    #[test]
+    fn zsh_hook_is_silent_when_the_log_cannot_be_opened() {
+        let dir = temp_file("sin-carpeta");
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = zsh_hook(
+            &dir,
+            &dir.join("no-existe").join("history"),
+            "_colibri_preexec 'ls'",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(err, "");
+    }
+
+    #[test]
+    fn zsh_hook_recreates_a_deleted_log_private_even_with_noclobber() {
+        let dir = temp_file("borrado");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("history");
+        let err = zsh_hook(
+            &dir,
+            &log,
+            &format!(
+                "setopt noclobber\nrm -f {}\n_colibri_preexec 'echo uno'",
+                log.display()
+            ),
+        );
+        let uses = parse_log(&std::fs::read(&log).unwrap_or_default());
+        let mode = std::fs::metadata(&log).map(|m| m.permissions().mode() & 0o777);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(err, "");
+        assert_eq!(uses.len(), 1);
+        assert_eq!(mode.ok(), Some(0o600));
     }
 
     #[test]
