@@ -1518,8 +1518,8 @@ fn link_card(
 /// Menú del clic derecho en la terminal. Sobre un enlace web ofrece copiarlo o abrirlo; sobre
 /// la ruta de un archivo, copiar la ruta entera o abrirla (como ⌘-clic); y siempre, copiar lo
 /// seleccionado y pegar. Si el programa pidió informes de ratón, el clic derecho es suyo
-/// (con Shift sale el menú, igual que con Shift se selecciona). Devuelve el enlace del menú
-/// abierto, para subrayarlo.
+/// (con Shift sale el menú, igual que con Shift se selecciona), salvo sobre un enlace web
+/// (`menu_on_right_click`). Devuelve el enlace del menú abierto, para subrayarlo.
 ///
 /// Solo trabaja con un clic derecho o con el menú abierto: en el resto de cuadros no mira la
 /// rejilla.
@@ -1544,10 +1544,13 @@ fn term_menu(
         return None;
     }
     // Con informes de ratón, el clic derecho sin Shift es del programa: ni abre el menú ni lo
-    // reabre (si estaba abierto, ese clic lo cierra, porque aquí ya no se muestra).
+    // reabre (si estaba abierto, ese clic lo cierra, porque aquí ya no se muestra). Sobre un
+    // enlace web sí sale: `report_mouse` no le mandó la pulsación y lo apuntó al pulsar.
     if clicked {
         let shift = ctx.input(|i| i.modifiers.shift);
-        if s.term.lock().mode().intersects(TermMode::MOUSE_MODE) && !shift {
+        let mouse_mode = s.term.lock().mode().intersects(TermMode::MOUSE_MODE);
+        let on_link = std::mem::take(&mut s.right_on_link);
+        if !menu_on_right_click(mouse_mode, shift, on_link) {
             return None;
         }
     }
@@ -1618,6 +1621,22 @@ fn term_menu(
     } else {
         None
     }
+}
+
+/// Si un clic derecho abre el menú de la terminal. Con informes de ratón (`mouse_mode`) es
+/// del programa, salvo con Shift o sobre un enlace web (`on_link`): así se copian las
+/// direcciones de Claude Code, que lee el ratón. Fuera de los enlaces nada cambia.
+fn menu_on_right_click(mouse_mode: bool, shift: bool, on_link: bool) -> bool {
+    !mouse_mode || shift || on_link
+}
+
+/// Si bajo `pos` hay un enlace web o de correo (sin mirar el disco: `link_at` sin carpeta
+/// solo busca direcciones).
+fn url_under(s: &Session, pos: Pos2, origin: Pos2, m: &Metrics) -> bool {
+    let term = s.term.lock();
+    let offset = term.grid().display_offset();
+    let (point, _) = grid_point(pos, origin, m, s, offset);
+    link_at(&term, point, None).is_some()
 }
 
 /// Lo que copia «Copiar enlace» o «Copiar ruta»: la dirección entera (la de un hiperenlace
@@ -2186,6 +2205,14 @@ fn report_mouse(
                 s.link_press = Some(Withheld { button: 0, cell });
                 continue;
             }
+            // Botón derecho sobre un enlace web: es para el menú (`term_menu`), y el programa
+            // no recibe ni la pulsación ni, como no queda en `mouse_down`, la suelta.
+            if b == 2 {
+                s.right_on_link = url_under(s, pos, origin, m);
+                if s.right_on_link {
+                    continue;
+                }
+            }
             s.mouse_down = Some(b as u8);
             out.extend(
                 mouse_seq(b as u8 + mod_bits, cell.0, cell.1, true, sgr).unwrap_or_default(),
@@ -2445,7 +2472,9 @@ mod tests {
     use super::{
         PointerEv, Target, Withheld, WithheldOut, copy_text, opens_on_click, withheld_step,
     };
-    use super::{file_command, mouse_seq, path_span, split_position, url_span};
+    use super::{
+        file_command, menu_on_right_click, mouse_seq, path_span, split_position, url_span,
+    };
 
     #[test]
     fn direccion_cortada_por_el_medio() {
@@ -2480,6 +2509,18 @@ mod tests {
         // De una ruta, la ruta absoluta sin la línea ni la columna.
         let file = Target::File(PathBuf::from("/tmp/src/view.rs"), Some(120), Some(8));
         assert_eq!(copy_text(&file), "/tmp/src/view.rs");
+    }
+
+    #[test]
+    fn clic_derecho_sobre_un_enlace_abre_el_menu_aunque_el_programa_lea_el_raton() {
+        // Sin informes de ratón, el menú sale siempre.
+        assert!(menu_on_right_click(false, false, false));
+        assert!(menu_on_right_click(false, false, true));
+        // Con informes, el clic derecho es del programa salvo con Shift o sobre un enlace web
+        // (lo que hace Claude Code con sus direcciones).
+        assert!(!menu_on_right_click(true, false, false));
+        assert!(menu_on_right_click(true, true, false));
+        assert!(menu_on_right_click(true, false, true));
     }
 
     #[test]
