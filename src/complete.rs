@@ -213,11 +213,19 @@ fn escape_into(out: &mut String, name: &str) {
 }
 
 /// Tab con la lista abierta (o al abrirla), como en Warp: si las sugerencias que empiezan por
-/// lo escrito (mayúsculas incluidas) comparten algo más, el texto que sustituye a la palabra
-/// con eso añadido. Si solo una empieza por lo escrito, ella entera (`true`: la lista se
-/// cierra, como al elegirla). `None` si no hay nada que añadir: entonces Tab avanza.
+/// lo escrito comparten algo más, el texto que sustituye a la palabra con eso añadido. Si solo
+/// una empieza por lo escrito, ella entera (`true`: la lista se cierra, como al elegirla).
+/// `None` si no hay nada que añadir: entonces Tab avanza.
+///
+/// «Empezar por lo escrito» no distingue mayúsculas, como la lista: con «m», `mira` no es la
+/// única si también están `Monti` y `Monti-occidente` (antes Tab escribía `mira/` a ciegas).
+/// Pero lo que se añade nunca cambia lo escrito: si alguna difiere en mayúsculas dentro de
+/// lo tecleado, no se rellena nada y se abre la lista.
 pub fn common_fill(t: &Target, items: &[Item]) -> Option<(String, bool)> {
-    let mut starting = items.iter().filter(|i| i.name.starts_with(&t.prefix));
+    let needle = t.prefix.to_lowercase();
+    let mut starting = items
+        .iter()
+        .filter(|i| i.name.to_lowercase().starts_with(&needle));
     let first = starting.next()?;
     let mut common = first.name.as_str();
     let mut alone = true;
@@ -229,6 +237,9 @@ pub fn common_fill(t: &Target, items: &[Item]) -> Option<(String, bool)> {
             .find(|((_, a), b)| a != b)
             .map_or(common.len().min(item.name.len()), |((at, _), _)| at);
         common = &common[..same];
+    }
+    if !common.starts_with(&t.prefix) {
+        return None;
     }
     if alone {
         return Some((replacement(t, first), true));
@@ -1292,5 +1303,34 @@ mod tests {
         // Nada que añadir: avanza la selección en vez de rellenar.
         let items = [item("ab", Kind::File), item("ac", Kind::File)];
         assert_eq!(common_fill(&target("cat a").unwrap(), &items), None);
+        // «cd m» con `mira`, `Monti` y `Monti-occidente`: `mira` es la única que empieza por
+        // «m» con su minúscula, pero no la única que empieza por esa letra. Se abre la lista
+        // sin tocar lo escrito en vez de escribir `mira/` a ciegas.
+        let items = [
+            item("mira", Kind::Dir),
+            item("Monti", Kind::Dir),
+            item("Monti-occidente", Kind::Dir),
+            item("arepamia", Kind::Dir),
+        ];
+        assert_eq!(common_fill(&target("cd m").unwrap(), &items), None);
+        // Tampoco se rellena lo común de las minúsculas («mi») si hay otras con mayúscula.
+        let items = [
+            item("mira", Kind::Dir),
+            item("mitad", Kind::Dir),
+            item("Monti", Kind::Dir),
+        ];
+        assert_eq!(common_fill(&target("cd m").unwrap(), &items), None);
+        // Con «Mo», las dos `Monti…` sí comparten «Monti».
+        let items = [
+            item("mira", Kind::Dir),
+            item("Monti", Kind::Dir),
+            item("Monti-occidente", Kind::Dir),
+        ];
+        assert_eq!(
+            common_fill(&target("cd Mo").unwrap(), &items),
+            Some(("Monti".into(), false))
+        );
+        // Una sola, pero con otras mayúsculas: no se cambia lo escrito (se abre la lista).
+        assert_eq!(common_fill(&target("cd mon").unwrap(), &items[1..2]), None);
     }
 }
